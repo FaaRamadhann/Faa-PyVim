@@ -2,7 +2,7 @@
 
 # Faa PyVim
 
-Modul Magisk / KernelSU / APatch untuk **PyVim v0.4.0**, editor teks modal
+Modul Magisk / KernelSU / APatch untuk **PyVim v0.4.1**, editor teks modal
 yang berjalan di terminal dan ditulis dengan Python.
 
 Python 3.14.7 (arm64) dan seluruh dependency sudah dibundel. Tidak perlu
@@ -58,8 +58,9 @@ utuh.
 - **Lompat baris**: `:{nomor}`, `gg`, `G`, atau `{count}G`.
 - **Simpan selalu LF**: `CRLF`/`CR` dinormalkan saat menulis file, dan file
   non-kosong selalu diakhiri satu newline.
-- **CLI**: `--clean`, `--cmd`, serta opsi kompatibilitas `--noplugin`,
-  `--config PATH`, dan `-u FILE` (pemuatan konfigurasi belum diimplementasikan).
+- **CLI**: `--clean`, `--cmd`, `--no-autoindent` (alias `-n-ai`, `-na`), serta
+  opsi kompatibilitas `--noplugin`, `--config PATH`, dan `-u FILE` (pemuatan
+  konfigurasi belum diimplementasikan).
 
 ## Runtime Python sudah dibundel
 
@@ -120,7 +121,7 @@ python zip.py
 Output:
 
 ```text
-build/faapyvim-v0.4.0.zip
+build/faapyvim-v0.4.1.zip
 ```
 
 ZIP berisi `module.prop` di root (bukan di dalam folder bersarang), dan
@@ -172,6 +173,7 @@ Atribusi dan license runtime ada di
 pyvim                 # buffer kosong
 pyvim main.py         # buka file
 pyvim a.py b.txt      # beberapa buffer
+pyvim --no-autoindent main.py     # mulai tanpa auto-indent
 pyvim --cmd 'set number' main.py  # command sebelum UI
 pynvim main.py        # alias
 pyvi main.py          # alias
@@ -264,6 +266,14 @@ Saat menyimpan, PyVim menormalkan `CRLF` dan `CR` menjadi `LF`, lalu menulis
 byte UTF-8 mentah tanpa konversi newline dari OS. File non-kosong selalu
 diakhiri satu newline, sedangkan file yang isinya hanya satu baris kosong
 (`"\n"`) tetap dipertahankan.
+
+## Perubahan 0.4.1
+
+- **CLI auto-indent**: `pyvim --no-autoindent`, `-n-ai`, dan `-na` memulai
+  editor dengan auto-indent mati (setara `:set noautoindent`). Auto-indent
+  tetap aktif secara default dan masih bisa diubah lewat `:set ai` / `:set noai`.
+- Opsi baru muncul di `pyvim --help` dan epilog bantuan `-h`.
+- Tidak ada perubahan perilaku lain; 0.4.0 tetap menjadi basis fitur.
 
 ## Perubahan 0.4.0
 

@@ -50,7 +50,7 @@ except ImportError:
 
 
 APP_NAME = "PyVim"
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 
 # A terminal that does not support bracketed paste delivers pasted text as a
 # burst of ordinary key presses. Grouping a burst this large into one paste is
@@ -96,7 +96,13 @@ class FileBuffer:
 
 
 class PyVim:
-    def __init__(self, paths: list[str], *, clean: bool = False):
+    def __init__(
+        self,
+        paths: list[str],
+        *,
+        clean: bool = False,
+        autoindent: bool = True,
+    ):
         self.mode = "NORMAL"
         self.message = f"PyVim {VERSION} — :help for commands"
         self.command_buffer = Buffer()
@@ -138,7 +144,7 @@ class PyVim:
         self._tabstop = 4
         self._shiftwidth = 4
         self._expandtab = True
-        self._autoindent = True
+        self._autoindent = autoindent
         self._ignorecase = False
         self._wrap_lines = False
 
@@ -2568,6 +2574,7 @@ def build_parser() -> argparse.ArgumentParser:
   pyvim main.py                 Open a file
   pyvim main.py notes.txt       Open multiple files as buffers
   pyvim --clean main.py         Start with default settings
+  pyvim --no-autoindent main.py Start without auto-indent
 
 Normal-mode keys:
   i/a/o/O       Enter Insert mode (o/O auto-indent)
@@ -2629,6 +2636,13 @@ Reserved CLI options (accepted for compatibility):
         help="start without user configuration (no config is loaded yet)",
     )
     parser.add_argument(
+        "--no-autoindent",
+        "-n-ai",
+        "-na",
+        action="store_true",
+        help="start with auto-indent disabled (same as :set noautoindent)",
+    )
+    parser.add_argument(
         "--noplugin",
         action="store_true",
         help="reserved; plugins are not implemented",
@@ -2660,7 +2674,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        editor = PyVim(args.files, clean=args.clean)
+        editor = PyVim(
+            args.files,
+            clean=args.clean,
+            autoindent=not args.no_autoindent,
+        )
 
         for command in args.cmd:
             editor._execute_command(command)

@@ -2,7 +2,7 @@
 
 # Faa PyVim
 
-Magisk / KernelSU / APatch module for **PyVim v0.4.0**, a terminal-native
+Magisk / KernelSU / APatch module for **PyVim v0.4.1**, a terminal-native
 modal text editor written in Python.
 
 Python 3.14.7 (arm64) and all dependencies are bundled. You do not need a
@@ -57,8 +57,9 @@ left untouched.
 - **Goto line**: `:{number}`, `gg`, `G`, or `{count}G`.
 - **Always save LF**: `CRLF`/`CR` are normalized when writing, and non-empty
   files always end with one newline.
-- **CLI**: `--clean`, `--cmd`, plus compatibility flags `--noplugin`,
-  `--config PATH`, and `-u FILE` (configuration loading is not implemented).
+- **CLI**: `--clean`, `--cmd`, `--no-autoindent` (aliases `-n-ai`, `-na`),
+  plus compatibility flags `--noplugin`, `--config PATH`, and `-u FILE`
+  (configuration loading is not implemented).
 
 ## Bundled Python runtime
 
@@ -118,7 +119,7 @@ python zip.py
 Output:
 
 ```text
-build/faapyvim-v0.4.0.zip
+build/faapyvim-v0.4.1.zip
 ```
 
 The ZIP contains `module.prop` at its root (not inside a nested folder), and
@@ -169,6 +170,7 @@ Runtime licensing/attribution is in `system/etc/pyvim/runtime/NOTICE.txt` and
 pyvim                 # empty buffer
 pyvim main.py         # open a file
 pyvim a.py b.txt      # multiple buffers
+pyvim --no-autoindent main.py     # start without auto-indent
 pyvim --cmd 'set number' main.py  # run a command before the UI
 pynvim main.py        # alias
 pyvi main.py          # alias
@@ -260,6 +262,14 @@ pyvim --version
 On save, PyVim normalizes `CRLF` and `CR` to `LF`, then writes raw UTF-8 bytes
 without any OS newline translation. Non-empty files always end with one
 newline, while a file containing only an empty line (`"\n"`) keeps that byte.
+
+## What's new in 0.4.1
+
+- **CLI auto-indent**: `pyvim --no-autoindent`, `-n-ai`, and `-na` start the
+  editor with auto-indent off (same as `:set noautoindent`). Auto-indent stays
+  on by default and can still be toggled with `:set ai` / `:set noai`.
+- The new option appears in `pyvim --help` and the `-h` epilog.
+- No other behavior changes; 0.4.0 remains the feature baseline.
 
 ## What's new in 0.4.0
 
