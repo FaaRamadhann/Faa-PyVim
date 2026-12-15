@@ -77,7 +77,7 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M12 3v12"></path><path d="M7 10l5 5 5-5"></path><path d="M4 21h16"></path>
               </svg>
-              <span data-en="Download v0.4.0">Unduh v0.4.0</span>
+              <span data-en="Download v0.4.1">Unduh v0.4.1</span>
             </a>
             <a class="btn btn-ghost" href="https://github.com/FaaRamadhann/Faa-PyVim">
               <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -115,10 +115,11 @@
         <div class="section-head">
           <p class="eyebrow" data-en="What you get">Yang kamu dapat</p>
           <h2 data-en="Small module, complete editing.">Modul kecil, editing lengkap.</h2>
-          <p class="section-sub" data-en="PyVim 0.4.0 adds Vim-style operators, counts, indentation, case toggling, and a full :set system to visual selection, registers, clipboard sync, and multi-buffer editing.">
-            PyVim 0.4.0 menambahkan operator ala Vim, count, indentasi, toggle
-            huruf besar/kecil, dan sistem `:set` lengkap ke visual selection,
-            register, sinkronisasi clipboard, dan multi-buffer.
+          <p class="section-sub" data-en="PyVim 0.4.1 adds a --no-autoindent CLI switch on top of Vim-style operators, counts, indentation, case toggling, and a full :set system for visual selection, registers, clipboard sync, and multi-buffer editing.">
+            PyVim 0.4.1 menambahkan saklar CLI `--no-autoindent` di atas operator
+            ala Vim, count, indentasi, toggle huruf besar/kecil, dan sistem
+            `:set` lengkap untuk visual selection, register, sinkronisasi
+            clipboard, dan multi-buffer.
           </p>
         </div>
 
@@ -176,7 +177,7 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h7"></path><path d="M17 16l3 3-3 3"></path></svg>
             </span>
             <h3 data-en="Options &amp; indentation">Opsi &amp; indentasi</h3>
-            <p data-en=":set number, wrap, tabstop, shiftwidth, expandtab, autoindent, ignorecase, and :set all. Tab/Shift+Tab and Enter auto-indent work in Insert mode.">`:set number`, `wrap`, `tabstop`, `shiftwidth`, `expandtab`, `autoindent`, `ignorecase`, dan `:set all`. `Tab`/`Shift+Tab` serta auto-indent `Enter` bekerja di Insert mode.</p>
+            <p data-en=":set number, wrap, tabstop, shiftwidth, expandtab, autoindent, ignorecase, and :set all. Tab/Shift+Tab and Enter auto-indent work in Insert mode, and --no-autoindent starts with auto-indent off.">`:set number`, `wrap`, `tabstop`, `shiftwidth`, `expandtab`, `autoindent`, `ignorecase`, dan `:set all`. `Tab`/`Shift+Tab` serta auto-indent `Enter` bekerja di Insert mode, dan `--no-autoindent` memulai dengan auto-indent mati.</p>
           </article>
 
           <article class="card">
@@ -257,7 +258,7 @@
             <span class="step-num">1</span>
             <div>
               <h3 data-en="Download the ZIP">Unduh ZIP</h3>
-              <p data-en="Grab faapyvim-v0.2.8.zip from the latest GitHub release.">Ambil `faapyvim-v0.2.8.zip` dari release GitHub terbaru.</p>
+              <p data-en="Grab faapyvim-v0.4.1.zip from the latest GitHub release.">Ambil `faapyvim-v0.4.1.zip` dari release GitHub terbaru.</p>
               <a class="text-link" href="https://github.com/FaaRamadhann/Faa-PyVim/releases/latest" data-en="Open latest release →">Buka release terbaru →</a>
             </div>
           </li>
@@ -342,6 +343,21 @@ pyvim notes.txt</code></pre>
             </tbody>
           </table>
         </div>
+
+        <div class="panel panel-wide">
+          <h3 data-en="Command-line options">Opsi command line</h3>
+          <table>
+            <thead><tr><th data-en="Option">Opsi</th><th data-en="Action">Fungsi</th></tr></thead>
+            <tbody>
+              <tr><td><code>pyvim FILE ...</code></td><td data-en="Open one or more files as buffers">Buka satu atau beberapa file sebagai buffer</td></tr>
+              <tr><td><code>--clean</code></td><td data-en="Start with default settings">Mulai dengan pengaturan default</td></tr>
+              <tr><td><code>--no-autoindent</code> <code>-n-ai</code> <code>-na</code></td><td data-en="Start with auto-indent disabled, same as :set noautoindent">Mulai dengan auto-indent mati, setara `:set noautoindent`</td></tr>
+              <tr><td><code>--cmd 'set ...'</code></td><td data-en="Run an Ex command before the UI opens">Jalankan Ex command sebelum UI tampil</td></tr>
+              <tr><td><code>--help</code> <code>--version</code></td><td data-en="Show help or version, then exit">Tampilkan bantuan atau versi, lalu keluar</td></tr>
+              <tr><td><code>:set ai</code> <code>:set noai</code></td><td data-en="Toggle auto-indent while the editor is running">Nyalakan/matikan auto-indent saat editor berjalan</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </section>
 
@@ -358,7 +374,7 @@ pyvim notes.txt</code></pre>
 python zip.py
 
 <span class="t-dim"># output</span>
-build/faapyvim-v0.2.8.zip</code></pre>
+build/faapyvim-v0.4.1.zip</code></pre>
             <p class="muted" data-en="The repository root is the module root: module.prop, customize.sh, META-INF/, and system/ are packed at the ZIP root.">Root repository adalah root modul: `module.prop`, `customize.sh`, `META-INF/`, dan `system/` dipaketkan di root ZIP.</p>
           </div>
           <ul class="checklist">
@@ -409,6 +425,10 @@ build/faapyvim-v0.2.8.zip</code></pre>
           <details>
             <summary data-en="Does it work on x86_64?">Bisa jalan di x86_64?</summary>
             <p data-en="Not with this release. The bundled CPython build is arm64-v8a only.">Belum untuk rilis ini. Build CPython yang dibundel hanya arm64-v8a.</p>
+          </details>
+          <details>
+            <summary data-en="Can I disable auto-indent?">Bisa matikan auto-indent?</summary>
+            <p data-en="Yes. Start PyVim with --no-autoindent, -n-ai, or -na, then re-enable it inside the editor with :set ai. Auto-indent stays on by default.">Bisa. Jalankan PyVim dengan `--no-autoindent`, `-n-ai`, atau `-na`, lalu nyalakan lagi di dalam editor dengan `:set ai`. Defaultnya auto-indent tetap aktif.</p>
           </details>
           <details>
             <summary data-en="How do I update?">Cara update?</summary>
