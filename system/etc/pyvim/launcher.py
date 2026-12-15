@@ -3,12 +3,14 @@
 # Copyright (C) 2026 Faa Ramadhan
 """Faa PyVim bootstrap.
 
-Validates the private bundled Python runtime and the vendored pure-Python
+Validates the available Python runtime and the vendored pure-Python
 dependencies before handing control to pyvim.py.
 
-The shell launcher already checks the private interpreter and the vendor
-folders. This bootstrap turns an incompatible/partial runtime into a clear
-PyVim error instead of an unrelated traceback or a misleading pip suggestion.
+Built-in ships a private CPython runtime. Single uses the python3 provided by
+an external Python module (Faa Magisk Python or Faa Python3). The shell
+launcher already checks the runtime and the vendor folders; this bootstrap
+turns an incompatible/partial setup into a clear PyVim error instead of an
+unrelated traceback or a misleading pip suggestion.
 """
 
 from __future__ import annotations
@@ -27,7 +29,9 @@ sys.path.insert(0, HERE)
 if sys.version_info < (3, 10):
     print(
         "[PyVim] ERROR: Python 3.10+ is required.\n"
-        "[PyVim] Reinstall modul Faa PyVim; interpreter bundled tidak valid.",
+        "[PyVim] Varian Built-in: reinstall modul Faa PyVim.\n"
+        "[PyVim] Varian Single: pasang Faa Magisk Python atau Faa Python3 "
+        "(pilih salah satu), lalu reboot.",
         file=sys.stderr,
     )
     raise SystemExit(127)

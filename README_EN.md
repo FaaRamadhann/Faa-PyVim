@@ -5,8 +5,28 @@
 Magisk / KernelSU / APatch module for **PyVim v0.4.1**, a terminal-native
 mode-based text editor written in Python.
 
-Python 3.14.7 (arm64) and all dependencies are bundled. You do not need a
-separate Python module, and there is no `pip install` at runtime.
+Python 3.14.7 (arm64) and all dependencies are bundled in the **Built-in**
+variant. The **Single** variant ships without Python and uses an external
+Python module. There is no `pip install` at runtime in either variant.
+
+## Variants
+
+Starting with v0.4.1 the module ships as two packages. Pick **one**; both use
+the `faapyvim` module id, so installing the other replaces it.
+
+| Variant | ZIP | Contents |
+| --- | --- | --- |
+| **Built-in** | `faapyvim_0.4.1_Built-in.zip` | Python 3.14.7 (arm64) + dependencies bundled. No external Python module needed. |
+| **Single** | `faapyvim_0.4.1_single.zip` | No Python. Requires an external Python module. |
+
+The **Single** variant uses `python3` from one of these modules:
+
+- [Faa Magisk Python](https://github.com/FaaRamadhann/Magisk-Python) (`faapython`)
+- [Faa Python3](https://github.com/FaaRamadhann/Faa-Python) (`faapythn`)
+
+> **Warning:** install **only one** Python module. Both provide
+> `/system/bin/python3`, so installing both at the same time can conflict. The
+> Single installer warns when it finds two Python modules or none at all.
 
 The module provides three commands:
 
@@ -61,11 +81,11 @@ left untouched.
   plus compatibility flags `--noplugin`, `--config PATH`, and `-u FILE`
   (configuration loading is not implemented).
 
-## Bundled Python runtime
+## Bundled Python runtime (Built-in)
 
-Python is included in this module. You do **not** need to install
+The **Built-in** variant includes Python. You do **not** need to install
 [`FaaRamadhann/Magisk-Python`](https://github.com/FaaRamadhann/Magisk-Python)
-first.
+first. The **Single** variant does not include this runtime; see Variants.
 
 ```text
 Python 3.14.7 (CPython, arm64-v8a / AArch64)
@@ -84,29 +104,36 @@ FaaDL (`/system/lib64/<app>` + private `PYTHONHOME`). Consequences:
 - Runtime files live only at `/system/bin/pyvim-python3.14` and
   `/system/lib64/faapyvim`; there is no bare `python*` interpreter in
   `/system/bin`.
-- The bundled runtime is arm64-only. x86_64 devices are not supported by this
-  release.
+- The bundled runtime (Built-in variant) is arm64-only. x86_64 devices are not
+  supported by this release; Single follows the architecture of the external
+  Python module.
 
 The launcher sets `PYTHONHOME`, `LD_LIBRARY_PATH`, `PYTHONPATH`,
 `PYTHONDONTWRITEBYTECODE=1`, and `PYTHONNOUSERSITE=1` before executing the
-private interpreter.
+private interpreter. In the Single variant the launcher uses `python3` from the
+external Python module and only adds `PYTHONPATH` to PyVim's `vendor` folder.
 
 If the bundled interpreter or stdlib is missing, the launcher exits with code
 `127` and prints:
 
 ```text
-[PyVim] ERROR: interpreter bundled tidak ditemukan: /system/bin/pyvim-python3.14
-[PyVim] Reinstall modul Faa PyVim.
+[PyVim] ERROR: runtime Python bundled tidak lengkap di /system/lib64/faapyvim.
+[PyVim] Reinstall modul Faa PyVim varian Built-in, atau pakai varian Single.
 ```
 
 ## Install
 
-1. Install `faapyvim` from the ZIP in the Magisk / KernelSU / APatch app.
-2. Reboot so `/system/bin` and `/system/lib64` mounts are active.
-3. Run `pyvim --version`.
+1. Pick a ZIP: `faapyvim_0.4.1_Built-in.zip` or `faapyvim_0.4.1_single.zip`.
+2. Install it from the Magisk / KernelSU / APatch app.
+3. Reboot so `/system/bin` and `/system/lib64` mounts are active.
+4. For Single, make sure one Python module (`faapython` or `faapythn`) is
+   installed and **only one** is active.
+5. Run `pyvim --version`.
 
-The installer checks the bundled runtime, PyVim source, and imports, then
-reports either `OK: PyVim siap dipakai.` or a clear error.
+The installer detects the variant: Built-in verifies the bundled runtime and
+imports, while Single looks for Python modules, warns when it finds two or
+none, then tests `python3` and PyVim. The expected result is
+`OK: PyVim siap dipakai.`.
 
 ## Build
 
@@ -116,34 +143,39 @@ From the repository root:
 python zip.py
 ```
 
-Output:
+Output (both variants):
 
 ```text
-build/faapyvim-v0.4.1.zip
+build/faapyvim_0.4.1_Built-in.zip
+build/faapyvim_0.4.1_single.zip
 ```
 
 The ZIP contains `module.prop` at its root (not inside a nested folder), and
-`system/bin/*` plus the interpreter are stored with executable permission.
+executable files (launcher, plus the interpreter for Built-in) are stored with
+executable permission.
 
 Useful variants:
 
 ```sh
-python zip.py --no-version          # build/faapyvim.zip
-python zip.py -o test.zip           # build/test.zip
+python zip.py --variant builtin     # Built-in only
+python zip.py --variant single      # single only
+python zip.py --no-version          # faapyvim_Built-in.zip, faapyvim_single.zip
+python zip.py --variant single -o test.zip
 ```
 
 `zip.py` validates before writing:
 
-- all required files and runtime directories exist;
+- all required files exist (runtime only for Built-in);
 - the bundled interpreter is an AArch64 ELF (`e_machine=183`);
 - vendored dependency versions match `requirements-vendor.txt`;
 - no `__pycache__` is included;
 - no bare `python*` interpreter is installed into `/system/bin`;
 - libraries only exist under `system/lib64/faapyvim/`;
+- the single ZIP contains no Python runtime at all;
 - shell scripts use LF, not CRLF;
 - ZIP entry names use `/`, not `\`;
 - `module.prop` is at the ZIP root;
-- launchers and the interpreter retain executable bits.
+- launchers (and the interpreter for Built-in) retain executable bits.
 
 ## Vendored dependencies
 
@@ -288,8 +320,8 @@ Full notices are in `system/etc/pyvim/runtime/NOTICE.txt`,
 
 - Validated statically and with host Python 3.15.2; on-device execution was not
   possible because no Android device was attached via adb.
-- Bundling the runtime adds about 30.5 MB uncompressed to the module; the ZIP
-  is about 11.2 MB.
+- Bundling the runtime adds about 30.5 MB uncompressed to the Built-in
+  variant; its ZIP is about 11.2 MB.
 - System clipboard support depends on the clipboard tool available on Android.
   If `pyperclip` fails, the copy still goes to the internal register and
   `p`/`P` still work.
@@ -302,10 +334,11 @@ Full notices are in `system/etc/pyvim/runtime/NOTICE.txt`,
 
 | Symptom | Fix |
 | --- | --- |
-| `[PyVim] ERROR: interpreter bundled tidak ditemukan` | Reinstall the PyVim ZIP; do not copy files manually. |
-| `[PyVim] ERROR: runtime Python bundled tidak lengkap` | Reinstall the ZIP; the runtime tree is partial. |
+| `[PyVim] ERROR: runtime Python bundled tidak lengkap` | Reinstall the Built-in ZIP; the runtime tree is partial. |
+| `[PyVim] ERROR: Python tidak ditemukan` (Single variant) | Install Faa Magisk Python or Faa Python3 (one of them), reboot, then run again. |
+| Installer warns that two Python modules are present | Disable or remove one; both provide `/system/bin/python3`. |
 | `[PyVim] ERROR: dependency bundled ... tidak ditemukan` | Reinstall the ZIP; the vendor tree is incomplete. |
 | `pyvim: not found` | Reboot after installing the module; check `ls -l /system/bin/pyvim`. |
 | Copy works but the system clipboard is empty | Normal on some devices; use `p`/`P` from the internal register. |
 | Editor opens but keys do not work | Use a real terminal/TTY (`adb shell`, terminal emulator, or a root shell). |
-| Device is x86_64 | Not supported by this release; the bundled runtime is arm64-only. |
+| Device is x86_64 | Built-in is not supported (arm64 runtime); Single follows the external Python module. |

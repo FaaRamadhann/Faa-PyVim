@@ -1,20 +1,28 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Faa Ramadhan
-"""zip.py - pack the Faa PyVim Magisk module into an installable ZIP.
+"""zip.py - pack the Faa PyVim Magisk module into installable ZIPs.
 
 The repository root is the Magisk module root (like Faa Magisk Python and
 FaaDL), so module.prop, customize.sh, META-INF/, and system/ end up at the ZIP
 root.
 
-The module bundles the arm64 Python 3.14.7 runtime privately at
-system/lib64/faapyvim, so it does not depend on the faapython module and does
-not collide with it.
+Two variants are produced:
+
+* Built-in - bundles the private arm64 Python 3.14.7 runtime at
+  system/lib64/faapyvim and does not need an external Python module.
+* single   - ships no Python runtime and uses python3 from either
+  Faa Magisk Python (faapython) or Faa Python3 (faapythn).
+
+Output names:
+    build/faapyvim_<version>_Built-in.zip
+    build/faapyvim_<version>_single.zip
 
 Usage:
-    python zip.py
+    python zip.py                       # build both variants
+    python zip.py --variant single      # build one variant
     python zip.py --no-version
-    python zip.py -o faapyvim-test.zip
+    python zip.py --variant single -o faapyvim-test.zip
 """
 
 from __future__ import annotations
@@ -33,9 +41,25 @@ ROOT = pathlib.Path(__file__).resolve().parent
 
 RUNTIME_PREFIX = "system/lib64/faapyvim/"
 RUNTIME_BIN = "system/bin/pyvim-python3.14"
+RUNTIME_NOTICE_PREFIX = "system/etc/pyvim/runtime/"
 EXPECTED_ELF_MACHINE = 183  # EM_AARCH64
 
-REQUIRED = [
+VARIANTS = {"builtin": "Built-in", "single": "single"}
+
+DESCRIPTIONS = {
+    "builtin": (
+        "PyVim {version} varian Built-in: editor teks berbasis mode terminal. "
+        "Python 3.14.7 arm64 + dependency dibundel; tidak perlu modul Python. "
+        "CLI: --no-autoindent / -n-ai / -na."
+    ),
+    "single": (
+        "PyVim {version} varian Single: editor teks berbasis mode terminal. "
+        "Tanpa Python bundled; butuh Faa Magisk Python ATAU Faa Python3 "
+        "(pasang salah satu saja). CLI: --no-autoindent / -n-ai / -na."
+    ),
+}
+
+REQUIRED_BASE = [
     "LICENSE",
     "module.prop",
     "customize.sh",
@@ -47,23 +71,25 @@ REQUIRED = [
     "system/etc/pyvim/vendor/pygments/__init__.py",
     "system/etc/pyvim/vendor/wcwidth/__init__.py",
     "system/etc/pyvim/vendor/pyperclip/__init__.py",
+] + [f"system/bin/{name}" for name in COMMANDS]
+
+REQUIRED_BUILTIN = [
     "system/etc/pyvim/runtime/LICENSE-Magisk-Python.txt",
     "system/etc/pyvim/runtime/NOTICE.txt",
     RUNTIME_BIN,
     RUNTIME_PREFIX + "libpython3.14.so",
     RUNTIME_PREFIX + "lib/python3.14/os.py",
     RUNTIME_PREFIX + "lib/python3.14/encodings/__init__.py",
-] + [f"system/bin/{name}" for name in COMMANDS]
+]
 
-REQUIRED_DIRS = [
+REQUIRED_DIRS_BUILTIN = [
     RUNTIME_PREFIX + "lib/python3.14",
     RUNTIME_PREFIX + "lib/python3.14/lib-dynload",
 ]
 
-EXECUTABLES = {
+EXECUTABLES_BASE = {
     "customize.sh",
     "META-INF/com/google/android/update-binary",
-    RUNTIME_BIN,
     *[f"system/bin/{name}" for name in COMMANDS],
 }
 
@@ -78,13 +104,49 @@ EXCLUDE_FILES = {
     "README_EN.md",
     "requirements-vendor.txt",
     "zip.py",
-    "standalone-pyvim.py"
+    "standalone-pyvim.py",
 }
 EXCLUDE_SUFFIXES = {".pyc", ".pyo", ".zip", ".whl"}
 
 FORBIDDEN_SUFFIXES = {
     ".so", ".pyd", ".dll", ".dylib", ".a", ".o", ".exe", ".pyc", ".pyo",
 }
+
+
+def required_for(variant: str) -> list[str]:
+    if variant == "builtin":
+        return REQUIRED_BASE + REQUIRED_BUILTIN
+    return list(REQUIRED_BASE)
+
+
+def required_dirs_for(variant: str) -> list[str]:
+    return REQUIRED_DIRS_BUILTIN if variant == "builtin" else []
+
+
+def executables_for(variant: str) -> set[str]:
+    if variant == "builtin":
+        return EXECUTABLES_BASE | {RUNTIME_BIN}
+    return set(EXECUTABLES_BASE)
+
+
+def is_runtime_path(rel: str) -> bool:
+    return rel == RUNTIME_BIN or rel.startswith(RUNTIME_PREFIX)
+
+
+def under(rel: str, prefix: str) -> bool:
+    base = prefix.rstrip("/")
+    return rel == base or rel.startswith(prefix)
+
+
+def variant_skip(rel: str, variant: str) -> bool:
+    if variant != "single":
+        return False
+    return (
+        rel == RUNTIME_BIN
+        or under(rel, RUNTIME_PREFIX)
+        or under(rel, RUNTIME_NOTICE_PREFIX)
+        or rel == "system/lib64"
+    )
 
 
 def read_version(module_dir: pathlib.Path) -> str:
@@ -99,11 +161,19 @@ def read_version(module_dir: pathlib.Path) -> str:
     return match.group(1).lstrip("v").strip() or "0.0.0"
 
 
-def should_skip(path: pathlib.Path, module_dir: pathlib.Path, out_zip: pathlib.Path) -> bool:
+def should_skip(
+    path: pathlib.Path,
+    module_dir: pathlib.Path,
+    out_zip: pathlib.Path,
+    variant: str,
+) -> bool:
     if path.resolve() == out_zip:
         return True
     rel = path.relative_to(module_dir)
     if any(part.lower() in EXCLUDE_DIRS for part in rel.parts):
+        return True
+    rel_posix = rel.as_posix()
+    if variant_skip(rel_posix, variant):
         return True
     if path.is_file():
         if path.name in EXCLUDE_FILES:
@@ -164,28 +234,25 @@ def check_vendor_versions(module_dir: pathlib.Path) -> None:
             sys.exit(f"Versi vendor {name} tidak cocok: {found!r} != {expected!r}")
 
 
-def is_runtime_path(rel: str) -> bool:
-    return rel == RUNTIME_BIN or rel.startswith(RUNTIME_PREFIX)
-
-
-def validate_tree(module_dir: pathlib.Path) -> None:
+def validate_tree(module_dir: pathlib.Path, variant: str) -> None:
     if not module_dir.is_dir():
         sys.exit(f"Module dir tidak ditemukan: {module_dir}")
 
-    missing = [name for name in REQUIRED if not (module_dir / name).is_file()]
+    missing = [name for name in required_for(variant) if not (module_dir / name).is_file()]
     if missing:
         sys.exit("File wajib hilang: " + ", ".join(missing))
 
-    missing_dirs = [name for name in REQUIRED_DIRS if not (module_dir / name).is_dir()]
+    missing_dirs = [name for name in required_dirs_for(variant) if not (module_dir / name).is_dir()]
     if missing_dirs:
         sys.exit("Direktori runtime hilang: " + ", ".join(missing_dirs))
 
-    data = (module_dir / RUNTIME_BIN).read_bytes()[:20]
-    if data[:4] != b"\x7fELF":
-        sys.exit(f"{RUNTIME_BIN} bukan binary ELF")
-    machine = int.from_bytes(data[18:20], "little")
-    if machine != EXPECTED_ELF_MACHINE:
-        sys.exit(f"{RUNTIME_BIN} bukan aarch64 (e_machine={machine})")
+    if variant == "builtin":
+        data = (module_dir / RUNTIME_BIN).read_bytes()[:20]
+        if data[:4] != b"\x7fELF":
+            sys.exit(f"{RUNTIME_BIN} bukan binary ELF")
+        machine = int.from_bytes(data[18:20], "little")
+        if machine != EXPECTED_ELF_MACHINE:
+            sys.exit(f"{RUNTIME_BIN} bukan aarch64 (e_machine={machine})")
 
     for name in (
         "customize.sh",
@@ -227,7 +294,17 @@ def validate_tree(module_dir: pathlib.Path) -> None:
             sys.exit(f"module.prop tidak memiliki {key}")
 
 
-def zip_info_for(path: pathlib.Path, arcname: str) -> zipfile.ZipInfo:
+def variant_prop(module_dir: pathlib.Path, variant: str) -> bytes:
+    text = (module_dir / "module.prop").read_text(encoding="utf-8")
+    version = read_version(module_dir)
+    desc = DESCRIPTIONS[variant].format(version=version)
+    text = re.sub(r"(?m)^description=.*$", lambda _: "description=" + desc, text)
+    if not text.endswith("\n"):
+        text += "\n"
+    return text.encode("utf-8")
+
+
+def zip_info_for(path: pathlib.Path, arcname: str, executables: set[str]) -> zipfile.ZipInfo:
     info = zipfile.ZipInfo(filename=arcname)
     info.create_system = 3  # Unix: supaya executable bit dihormati
     info.compress_type = zipfile.ZIP_DEFLATED
@@ -235,30 +312,35 @@ def zip_info_for(path: pathlib.Path, arcname: str) -> zipfile.ZipInfo:
         info.filename += "/"
         info.external_attr = (0o755 << 16) | 0x10
     else:
-        mode = 0o755 if arcname in EXECUTABLES else 0o644
+        mode = 0o755 if arcname in executables else 0o644
         info.external_attr = mode << 16
     return info
 
 
-def build(module_dir: pathlib.Path, out_zip: pathlib.Path) -> pathlib.Path:
-    validate_tree(module_dir)
+def build(module_dir: pathlib.Path, out_zip: pathlib.Path, variant: str) -> pathlib.Path:
+    validate_tree(module_dir, variant)
     out_zip = out_zip.resolve()
     out_zip.parent.mkdir(parents=True, exist_ok=True)
     if out_zip.exists():
         out_zip.unlink()
 
+    executables = executables_for(variant)
+    prop_bytes = variant_prop(module_dir, variant)
+
     files = [
         path
         for path in sorted(module_dir.rglob("*"))
-        if not should_skip(path, module_dir, out_zip)
+        if not should_skip(path, module_dir, out_zip, variant)
     ]
 
     with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as zf:
         for path in files:
             arc = path.relative_to(module_dir).as_posix()
-            info = zip_info_for(path, arc)
+            info = zip_info_for(path, arc, executables)
             if path.is_dir():
                 zf.writestr(info, b"")
+            elif arc == "module.prop":
+                zf.writestr(info, prop_bytes)
             else:
                 zf.writestr(info, path.read_bytes())
 
@@ -274,13 +356,23 @@ def build(module_dir: pathlib.Path, out_zip: pathlib.Path) -> pathlib.Path:
             rel = name.rstrip("/")
             if rel.lower().endswith(tuple(FORBIDDEN_SUFFIXES)) and not is_runtime_path(rel):
                 sys.exit(f"ZIP cacat, file binary terlarang: {name}")
-        for name in REQUIRED:
+        for name in required_for(variant):
             if name not in names:
                 sys.exit(f"ZIP cacat, hilang: {name}")
-        for name in EXECUTABLES:
+        for name in executables:
             info = zf.getinfo(name)
             if not ((info.external_attr >> 16) & 0o111):
                 sys.exit(f"ZIP cacat, executable bit hilang: {name}")
+        if variant == "single":
+            leaked = [
+                name
+                for name in names
+                if name == RUNTIME_BIN
+                or name.startswith(RUNTIME_PREFIX)
+                or name.startswith(RUNTIME_NOTICE_PREFIX)
+            ]
+            if leaked:
+                sys.exit(f"ZIP single tidak boleh memuat runtime: {leaked[:5]}")
 
     return out_zip
 
@@ -293,12 +385,32 @@ def sha256(path: pathlib.Path) -> str:
     return digest.hexdigest()
 
 
+def output_for(
+    outdir: pathlib.Path,
+    version: str,
+    variant: str,
+    no_version: bool,
+) -> pathlib.Path:
+    label = VARIANTS[variant]
+    stem = APP_NAME if no_version else f"{APP_NAME}_{version}"
+    return outdir / f"{stem}_{label}.zip"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Pack Faa PyVim menjadi ZIP Magisk.")
     parser.add_argument("path", nargs="?", default=".", help="Path module (default: folder script ini)")
-    parser.add_argument("-o", "--output", default=None, help="Nama output di build/")
+    parser.add_argument(
+        "--variant",
+        choices=("all", "builtin", "single"),
+        default="all",
+        help="Varian yang dibangun (default: all)",
+    )
+    parser.add_argument("-o", "--output", default=None, help="Nama output di build/ (hanya satu varian)")
     parser.add_argument("--no-version", action="store_true", help="Nama output tanpa versi")
     args = parser.parse_args(argv)
+
+    if args.output and args.variant == "all":
+        parser.error("-o/--output hanya bisa dipakai bersama --variant builtin|single")
 
     module_dir = pathlib.Path(args.path).resolve()
     if args.path == ".":
@@ -307,21 +419,22 @@ def main(argv: list[str] | None = None) -> int:
     outdir = module_dir / "build"
     outdir.mkdir(parents=True, exist_ok=True)
     version = read_version(module_dir)
-    if args.output:
-        out = pathlib.Path(args.output)
-        out = out if out.is_absolute() else (outdir / out.name)
-    elif args.no_version:
-        out = outdir / f"{APP_NAME}.zip"
-    else:
-        out = outdir / f"{APP_NAME}-v{version}.zip"
 
-    result = build(module_dir, out)
-    with zipfile.ZipFile(result) as zf:
-        entry_count = len(zf.namelist())
-    print(f"OK: {result}")
-    print(f"size: {result.stat().st_size / 1048576:.2f} MB")
-    print(f"sha256: {sha256(result)}")
-    print(f"files: {entry_count}")
+    selected = ("builtin", "single") if args.variant == "all" else (args.variant,)
+    for variant in selected:
+        if args.output:
+            out = pathlib.Path(args.output)
+            out = out if out.is_absolute() else (outdir / out.name)
+        else:
+            out = output_for(outdir, version, variant, args.no_version)
+
+        result = build(module_dir, out, variant)
+        with zipfile.ZipFile(result) as zf:
+            entry_count = len(zf.namelist())
+        print(f"OK [{VARIANTS[variant]}]: {result}")
+        print(f"size: {result.stat().st_size / 1048576:.2f} MB")
+        print(f"sha256: {sha256(result)}")
+        print(f"files: {entry_count}")
     return 0
 
 

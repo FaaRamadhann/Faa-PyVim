@@ -1,28 +1,46 @@
 #!/system/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Faa Ramadhan
-# Faa PyVim launcher.
+# Faa PyVim launcher (varian Built-in dan Single).
 #
-# Python 3.14.7 (arm64) DIBUNDEL di modul ini, pola yang sama seperti FaaDL:
+# Built-in memakai runtime privat:
 #   interpreter : /system/bin/pyvim-python3.14
-#   PYTHONHOME  : /system/lib64/faapyvim (stdlib + libpython3.14.so)
+#   PYTHONHOME  : /system/lib64/faapyvim
 #
-# Tidak perlu modul Faa Magisk Python terpisah.
+# Single tidak membawa Python. Wrapper memakai python3/python dari modul
+# Python luar (Faa Magisk Python atau Faa Python3); pasang salah satu saja.
 
-PYTHON="/system/bin/pyvim-python3.14"
-PYTHONHOME_DIR="/system/lib64/faapyvim"
 PYVIM_HOME="/system/etc/pyvim"
+PYTHON=""
 
-if [ ! -x "$PYTHON" ]; then
-    echo "[PyVim] ERROR: interpreter bundled tidak ditemukan: $PYTHON" >&2
-    echo "[PyVim] Reinstall modul Faa PyVim." >&2
-    exit 127
-fi
+if [ -x "/system/bin/pyvim-python3.14" ]; then
+    PYTHON="/system/bin/pyvim-python3.14"
+    PYTHONHOME_DIR="/system/lib64/faapyvim"
 
-if [ ! -d "$PYTHONHOME_DIR/lib/python3.14" ] || [ ! -f "$PYTHONHOME_DIR/libpython3.14.so" ]; then
-    echo "[PyVim] ERROR: runtime Python bundled tidak lengkap di $PYTHONHOME_DIR." >&2
-    echo "[PyVim] Reinstall modul Faa PyVim." >&2
-    exit 127
+    if [ ! -d "$PYTHONHOME_DIR/lib/python3.14" ] || [ ! -f "$PYTHONHOME_DIR/libpython3.14.so" ]; then
+        echo "[PyVim] ERROR: runtime Python bundled tidak lengkap di $PYTHONHOME_DIR." >&2
+        echo "[PyVim] Reinstall modul Faa PyVim varian Built-in, atau pakai varian Single." >&2
+        exit 127
+    fi
+
+    export PYTHONHOME="$PYTHONHOME_DIR"
+    export LD_LIBRARY_PATH="$PYTHONHOME_DIR/lib/python3.14/lib-dynload:$PYTHONHOME_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+else
+    for candidate in python3 python; do
+        if command -v "$candidate" >/dev/null 2>&1; then
+            PYTHON=$(command -v "$candidate")
+            break
+        fi
+    done
+
+    if [ -z "$PYTHON" ]; then
+        echo "[PyVim] ERROR: Python tidak ditemukan." >&2
+        echo "[PyVim] Varian Single butuh salah satu modul Python:" >&2
+        echo "[PyVim]   - Faa Magisk Python (faapython)" >&2
+        echo "[PyVim]   - Faa Python3 (faapythn)" >&2
+        echo "[PyVim] Pasang satu saja, reboot, lalu jalankan pyvim lagi." >&2
+        exit 127
+    fi
 fi
 
 if [ ! -f "$PYVIM_HOME/launcher.py" ] || [ ! -f "$PYVIM_HOME/pyvim.py" ]; then
@@ -39,8 +57,6 @@ for dep in prompt_toolkit pygments wcwidth pyperclip; do
     fi
 done
 
-export PYTHONHOME="$PYTHONHOME_DIR"
-export LD_LIBRARY_PATH="$PYTHONHOME_DIR/lib/python3.14/lib-dynload:$PYTHONHOME_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PYTHONPATH="$PYVIM_HOME/vendor:$PYVIM_HOME"
 export PYTHONDONTWRITEBYTECODE=1
 export PYTHONNOUSERSITE=1

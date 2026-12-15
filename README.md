@@ -5,8 +5,30 @@
 Modul Magisk / KernelSU / APatch untuk **PyVim v0.4.1**, editor teks berbasis mode
 yang berjalan di terminal dan ditulis dengan Python.
 
-Python 3.14.7 (arm64) dan seluruh dependency sudah dibundel. Tidak perlu
-memasang modul Python terpisah dan tidak ada `pip install` saat runtime.
+Python 3.14.7 (arm64) dan seluruh dependency dibundel pada varian **Built-in**.
+Varian **Single** tidak membawa Python dan memakai modul Python luar. Tidak ada
+`pip install` saat runtime di kedua varian.
+
+## Varian
+
+Mulai v0.4.1 modul tersedia dalam dua paket. Pilih **satu** saja; keduanya
+memakai id `faapyvim`, jadi memasang paket lain akan menggantikan versi
+sebelumnya.
+
+| Varian | ZIP | Isi |
+| --- | --- | --- |
+| **Built-in** | `faapyvim_0.4.1_Built-in.zip` | Python 3.14.7 (arm64) + dependency dibundel. Tidak perlu modul Python. |
+| **Single** | `faapyvim_0.4.1_single.zip` | Tanpa Python. Butuh modul Python luar. |
+
+Varian **Single** memakai `python3` dari salah satu modul berikut:
+
+- [Faa Magisk Python](https://github.com/FaaRamadhann/Magisk-Python) (`faapython`)
+- [Faa Python3](https://github.com/FaaRamadhann/Faa-Python) (`faapythn`)
+
+> **Peringatan:** pasang **salah satu** modul Python saja. Keduanya memasang
+> `/system/bin/python3`, jadi kalau dipasang bersamaan bisa saling bentrok.
+> Installer varian Single akan memberi peringatan bila mendeteksi dua modul
+> Python sekaligus atau tidak menemukan modul Python.
 
 Modul menyediakan tiga perintah:
 
@@ -62,11 +84,12 @@ utuh.
   opsi kompatibilitas `--noplugin`, `--config PATH`, dan `-u FILE` (pemuatan
   konfigurasi belum diimplementasikan).
 
-## Runtime Python sudah dibundel
+## Runtime Python (varian Built-in)
 
-Python sudah disertakan di dalam modul ini. Kamu **tidak perlu** memasang
+Di varian **Built-in**, Python disertakan di dalam modul. Kamu **tidak perlu**
+memasang
 [`FaaRamadhann/Magisk-Python`](https://github.com/FaaRamadhann/Magisk-Python)
-lebih dulu.
+lebih dulu. Varian **Single** tidak memuat runtime ini; lihat bagian Varian.
 
 ```text
 Python 3.14.7 (CPython, arm64-v8a / AArch64)
@@ -85,30 +108,37 @@ FaaDL (`/system/lib64/<app>` + `PYTHONHOME` privat). Konsekuensinya:
 - File runtime hanya ada di `/system/bin/pyvim-python3.14` dan
   `/system/lib64/faapyvim`; tidak ada interpreter `python*` telanjang di
   `/system/bin`.
-- Runtime yang dibundel hanya untuk arm64. Perangkat x86_64 belum didukung
-  oleh rilis ini.
+- Runtime yang dibundel (varian Built-in) hanya untuk arm64. Perangkat x86_64
+  belum didukung oleh rilis ini; varian Single mengikuti arsitektur modul
+  Python luar yang dipakai.
 
 Launcher mengatur `PYTHONHOME`, `LD_LIBRARY_PATH`, `PYTHONPATH`,
 `PYTHONDONTWRITEBYTECODE=1`, dan `PYTHONNOUSERSITE=1` sebelum menjalankan
-interpreter privat.
+interpreter privat. Pada varian Single, launcher memakai `python3` dari modul
+Python luar dan hanya menambahkan `PYTHONPATH` ke folder `vendor` PyVim.
 
 Kalau interpreter atau stdlib yang dibundel hilang, launcher berhenti dengan
 kode `127` dan mencetak:
 
 ```text
-[PyVim] ERROR: interpreter bundled tidak ditemukan: /system/bin/pyvim-python3.14
-[PyVim] Reinstall modul Faa PyVim.
+[PyVim] ERROR: runtime Python bundled tidak lengkap di /system/lib64/faapyvim.
+[PyVim] Reinstall modul Faa PyVim varian Built-in, atau pakai varian Single.
 ```
 
 ## Instalasi
 
-1. Pasang `faapyvim` dari file ZIP lewat aplikasi Magisk / KernelSU / APatch.
-2. Reboot agar mount `/system/bin` dan `/system/lib64` aktif.
-3. Jalankan `pyvim --version`.
+1. Pilih ZIP: `faapyvim_0.4.1_Built-in.zip` atau
+   `faapyvim_0.4.1_single.zip`.
+2. Pasang lewat aplikasi Magisk / KernelSU / APatch.
+3. Reboot agar mount `/system/bin` dan `/system/lib64` aktif.
+4. Khusus varian Single, pastikan salah satu modul Python (`faapython` atau
+   `faapythn`) sudah terpasang dan **hanya satu** yang aktif.
+5. Jalankan `pyvim --version`.
 
-Installer akan memeriksa runtime Python, source PyVim, dan dependency yang
-dibundel, lalu menampilkan `OK: PyVim siap dipakai.` atau pesan error yang
-jelas.
+Installer memeriksa varian secara otomatis: Built-in menguji runtime dan
+dependency yang dibundel, sedangkan Single mencari modul Python, memberi
+peringatan bila ada dua atau nol modul, lalu menguji `python3` dan PyVim.
+Hasil yang diharapkan: `OK: PyVim siap dipakai.`.
 
 ## Build
 
@@ -118,34 +148,39 @@ Dari root repository:
 python zip.py
 ```
 
-Output:
+Output (dua varian sekaligus):
 
 ```text
-build/faapyvim-v0.4.1.zip
+build/faapyvim_0.4.1_Built-in.zip
+build/faapyvim_0.4.1_single.zip
 ```
 
-ZIP berisi `module.prop` di root (bukan di dalam folder bersarang), dan
-`system/bin/*` beserta interpreter disimpan dengan permission executable.
+ZIP berisi `module.prop` di root (bukan di dalam folder bersarang), dan file
+yang dapat dieksekusi (launcher, plus interpreter untuk Built-in) disimpan
+dengan permission executable.
 
 Varian lain:
 
 ```sh
-python zip.py --no-version          # build/faapyvim.zip
-python zip.py -o test.zip           # build/test.zip
+python zip.py --variant builtin     # hanya Built-in
+python zip.py --variant single      # hanya single
+python zip.py --no-version          # faapyvim_Built-in.zip, faapyvim_single.zip
+python zip.py --variant single -o test.zip
 ```
 
 `zip.py` memvalidasi sebelum menulis ZIP:
 
-- semua file wajib dan direktori runtime tersedia;
+- semua file wajib tersedia (runtime hanya untuk Built-in);
 - interpreter yang dibundel adalah ELF AArch64 (`e_machine=183`);
 - versi dependency vendor cocok dengan `requirements-vendor.txt`;
 - tidak ada `__pycache__` yang ikut;
 - tidak ada interpreter `python*` telanjang di `/system/bin`;
 - library hanya berada di bawah `system/lib64/faapyvim/`;
+- ZIP varian single tidak memuat runtime Python sama sekali;
 - shell script memakai LF, bukan CRLF;
 - nama entry ZIP memakai `/`, bukan `\`;
 - `module.prop` berada di root ZIP;
-- launcher dan interpreter tetap memiliki executable bit.
+- launcher (dan interpreter untuk Built-in) tetap memiliki executable bit.
 
 ## Dependency yang dibundel
 
@@ -293,7 +328,8 @@ Notice lengkap ada di `system/etc/pyvim/runtime/NOTICE.txt`,
 - Sudah divalidasi secara statis dan dengan Python host 3.15.2; eksekusi di
   perangkat belum bisa dilakukan karena tidak ada perangkat Android yang
   terhubung lewat adb.
-- Runtime menambah sekitar 30,5 MB (uncompressed) ke modul; ZIP sekitar 11,2 MB.
+- Runtime menambah sekitar 30,5 MB (uncompressed) ke varian Built-in; ZIP
+  sekitar 11,2 MB.
 - Clipboard sistem bergantung pada tool clipboard yang tersedia di Android.
   Kalau `pyperclip` gagal, copy tetap masuk ke register internal dan paste
   `p`/`P` tetap bekerja.
@@ -308,10 +344,11 @@ Notice lengkap ada di `system/etc/pyvim/runtime/NOTICE.txt`,
 
 | Gejala | Solusi |
 | --- | --- |
-| `[PyVim] ERROR: interpreter bundled tidak ditemukan` | Reinstall ZIP PyVim; jangan menyalin file modul secara manual. |
-| `[PyVim] ERROR: runtime Python bundled tidak lengkap` | Reinstall ZIP; struktur runtime tidak utuh. |
+| `[PyVim] ERROR: runtime Python bundled tidak lengkap` | Reinstall ZIP Built-in; struktur runtime tidak utuh. |
+| `[PyVim] ERROR: Python tidak ditemukan` (varian Single) | Pasang Faa Magisk Python atau Faa Python3 (salah satu), reboot, lalu jalankan lagi. |
+| Installer memperingatkan ada dua modul Python | Nonaktifkan atau hapus salah satu; keduanya memasang `/system/bin/python3`. |
 | `[PyVim] ERROR: dependency bundled ... tidak ditemukan` | Reinstall ZIP; folder vendor tidak lengkap. |
 | `pyvim: not found` | Reboot setelah memasang modul; cek `ls -l /system/bin/pyvim`. |
 | Copy berhasil tapi clipboard sistem kosong | Normal di sebagian perangkat; gunakan `p`/`P` dari register internal. |
 | Editor terbuka tapi tombol tidak berfungsi | Pakai terminal/TTY sungguhan (`adb shell`, terminal emulator, atau root shell). |
-| Perangkat x86_64 | Belum didukung; runtime yang dibundel hanya arm64. |
+| Perangkat x86_64 | Varian Built-in belum didukung (runtime arm64); varian Single mengikuti modul Python luar. |

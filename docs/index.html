@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title data-en="Faa PyVim — Mode-based terminal editor for Android">Faa PyVim — Editor teks terminal berbasis mode untuk Android</title>
-  <meta name="description" content="Faa PyVim: editor teks berbasis mode di terminal untuk Android. Modul Magisk/KernelSU/APatch dengan Python 3.14.7 arm64 dan dependency yang sudah dibundel." data-en-content="Faa PyVim: a terminal-native mode-based text editor for Android. Magisk/KernelSU/APatch module with bundled Python 3.14.7 arm64 and dependencies.">
+  <meta name="description" content="Faa PyVim: editor teks berbasis mode di terminal untuk Android. Modul Magisk/KernelSU/APatch, tersedia varian Built-in (Python 3.14.7 arm64 dibundel) dan Single (tanpa Python)." data-en-content="Faa PyVim: a terminal-native mode-based text editor for Android. Magisk/KernelSU/APatch module in a Built-in variant (bundled Python 3.14.7 arm64) and a Single variant (no Python).">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Faa PyVim — Editor teks terminal berbasis mode untuk Android">
-  <meta property="og:description" content="Modul Magisk/KernelSU/APatch dengan Python 3.14.7 arm64 yang sudah dibundel. pyvim, pynvim, pyvi.">
+  <meta property="og:description" content="Modul Magisk/KernelSU/APatch dalam dua varian: Built-in dengan Python 3.14.7 arm64 dibundel, atau Single tanpa Python. pyvim, pynvim, pyvi.">
   <link rel="canonical" href="https://faaramadhann.github.io/Faa-PyVim/">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0e14'/%3E%3Cpath d='M16 22l12 10-12 10' fill='none' stroke='%237aa2ff' stroke-width='5' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M34 42h14' stroke='%2388d39a' stroke-width='5' stroke-linecap='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="styles.css">
@@ -32,6 +32,7 @@
       <nav class="nav" aria-label="Navigasi utama">
         <a href="#features" data-en="Features">Fitur</a>
         <a href="#runtime" data-en="Runtime">Runtime</a>
+        <a href="#variants" data-en="Variants">Varian</a>
         <a href="#install" data-en="Install">Instalasi</a>
         <a href="#usage" data-en="Usage">Penggunaan</a>
         <a href="#build" data-en="Build">Build</a>
@@ -66,10 +67,11 @@
             Magisk · KernelSU · APatch
           </p>
           <h1 data-en-html="Mode-based editing, <span class='grad'>right in your terminal.</span>">Editing berbasis mode, <span class="grad">langsung di terminal.</span></h1>
-          <p class="lede" data-en="PyVim is a mode-based text editor for Android with Python 3.14.7 (arm64) already bundled. No separate Python module, no runtime pip, no ROM vi/vim replaced.">
-            PyVim adalah editor teks berbasis mode untuk Android dengan Python 3.14.7 (arm64)
-            yang sudah dibundel. Tanpa modul Python terpisah, tanpa pip saat runtime,
-            dan tanpa menimpa `vi`/`vim` bawaan ROM.
+          <p class="lede" data-en="PyVim is a mode-based text editor for Android. Choose Built-in with Python 3.14.7 (arm64) bundled, or Single if you already run an external Python module. No runtime pip, no ROM vi/vim replaced.">
+            PyVim adalah editor teks berbasis mode untuk Android. Pilih Built-in dengan
+            Python 3.14.7 (arm64) yang sudah dibundel, atau Single kalau kamu sudah
+            memakai modul Python luar. Tanpa pip saat runtime, dan tanpa menimpa
+            `vi`/`vim` bawaan ROM.
           </p>
 
           <div class="hero-actions">
@@ -77,13 +79,13 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M12 3v12"></path><path d="M7 10l5 5 5-5"></path><path d="M4 21h16"></path>
               </svg>
-              <span data-en="Download v0.4.1">Unduh v0.4.1</span>
+              <span data-en="Download Built-in">Unduh Built-in</span>
             </a>
-            <a class="btn btn-ghost" href="https://github.com/FaaRamadhann/Faa-PyVim">
-              <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path d="M12 .5A11.5 11.5 0 0 0 .5 12a11.5 11.5 0 0 0 7.9 10.9c.6.1.8-.2.8-.6v-2c-3.2.7-3.9-1.5-3.9-1.5-.5-1.3-1.3-1.7-1.3-1.7-1-.7.1-.7.1-.7 1.1.1 1.7 1.2 1.7 1.2 1 1.7 2.7 1.2 3.3.9.1-.7.4-1.2.7-1.5-2.6-.3-5.3-1.3-5.3-5.7 0-1.3.5-2.3 1.2-3.1-.1-.3-.5-1.5.1-3.1 0 0 1-.3 3.2 1.2a11 11 0 0 1 5.8 0c2.2-1.5 3.2-1.2 3.2-1.2.6 1.6.2 2.8.1 3.1.8.8 1.2 1.8 1.2 3.1 0 4.4-2.7 5.4-5.3 5.7.4.4.8 1.1.8 2.2v3.2c0 .4.2.7.8.6A11.5 11.5 0 0 0 23.5 12 11.5 11.5 0 0 0 12 .5z"></path>
+            <a class="btn btn-ghost" href="https://github.com/FaaRamadhann/Faa-PyVim/releases/latest">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3v12"></path><path d="M7 10l5 5 5-5"></path><path d="M4 21h16"></path>
               </svg>
-              <span data-en="View source">Lihat source</span>
+              <span data-en="Download Single">Unduh Single</span>
             </a>
           </div>
 
@@ -106,6 +108,56 @@
 <span class="t-key">i</span> insert   <span class="t-key">v</span> visual    <span class="t-key">:</span> command
 <span class="t-key">R</span> replace  <span class="t-key">d/y</span> ops    <span class="t-key">u</span> undo
 <span class="t-key">gg/G</span> jump  <span class="t-key">/</span> search    <span class="t-key">:wq</span> save &amp; quit</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="variants">
+      <div class="wrap">
+        <div class="section-head">
+          <p class="eyebrow" data-en="Two packages">Dua paket</p>
+          <h2 data-en="Pick Built-in or Single.">Pilih Built-in atau Single.</h2>
+          <p class="section-sub" data-en="Starting with 0.4.1 there are two ZIPs. Both use the same module id, so installing one replaces the other. Use only one PyVim variant at a time.">
+            Mulai 0.4.1 ada dua ZIP. Keduanya memakai id modul yang sama, jadi
+            memasang salah satunya akan menggantikan yang lain. Pakai satu varian
+            PyVim saja.
+          </p>
+        </div>
+
+        <div class="cards">
+          <article class="card">
+            <span class="card-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8"></path><path d="M1 3h22v5H1z"></path><path d="M10 12h4"></path></svg>
+            </span>
+            <h3>Built-in</h3>
+            <p data-en="faapyvim_0.4.1_Built-in.zip - Python 3.14.7 (arm64) and dependencies bundled, about 11 MB. No external Python module needed.">
+              `faapyvim_0.4.1_Built-in.zip` — Python 3.14.7 (arm64) dan dependency
+              dibundel, sekitar 11 MB. Tidak perlu modul Python luar.
+            </p>
+          </article>
+
+          <article class="card">
+            <span class="card-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3h7v7"></path><path d="M21 3l-9 9"></path><path d="M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"></path></svg>
+            </span>
+            <h3>Single</h3>
+            <p data-en="faapyvim_0.4.1_single.zip - no Python, about 1.7 MB. Requires Faa Magisk Python or Faa Python3.">
+              `faapyvim_0.4.1_single.zip` — tanpa Python, sekitar 1,7 MB. Butuh
+              Faa Magisk Python atau Faa Python3.
+            </p>
+          </article>
+        </div>
+
+        <div class="note-grid">
+          <div class="note">
+            <strong data-en="Only one Python module">Satu modul Python saja</strong>
+            <p data-en="Faa Magisk Python (faapython) and Faa Python3 (faapythn) both provide /system/bin/python3. Install only one; the Single installer warns if it finds two or none.">
+              Faa Magisk Python (`faapython`) dan Faa Python3 (`faapythn`)
+              sama-sama menyediakan `/system/bin/python3`. Pasang salah satu
+              saja; installer Single memberi peringatan bila menemukan dua atau
+              tidak ada.
+            </p>
+          </div>
         </div>
       </div>
     </section>
@@ -195,11 +247,12 @@
       <div class="wrap">
         <div class="section-head">
           <p class="eyebrow" data-en="Architecture">Arsitektur</p>
-          <h2 data-en="Python is already inside.">Python sudah ada di dalam.</h2>
-          <p class="section-sub" data-en="A private CPython 3.14.7 runtime lives under /system/lib64/faapyvim. Nothing is installed into /system/bin/python3, so faapython and Faa PyVim can coexist.">
+          <h2 data-en="Python is inside Built-in.">Python sudah ada di varian Built-in.</h2>
+          <p class="section-sub" data-en="A private CPython 3.14.7 runtime lives under /system/lib64/faapyvim. Nothing is installed into /system/bin/python3, so faapython and the Built-in variant can coexist. Single uses python3 from an external Python module instead.">
             Runtime CPython 3.14.7 privat berada di `/system/lib64/faapyvim`. Tidak ada
-            yang dipasang ke `/system/bin/python3`, jadi `faapython` dan Faa PyVim bisa
-            hidup berdampingan.
+            yang dipasang ke `/system/bin/python3`, jadi `faapython` dan varian
+            Built-in bisa hidup berdampingan. Varian Single memakai `python3` dari
+            modul Python luar.
           </p>
         </div>
 
@@ -232,7 +285,7 @@
         <div class="note-grid">
           <div class="note">
             <strong data-en="No conflict">Tanpa konflik</strong>
-            <p data-en="No /system/bin/python3 symlink is created, so the faapython module is not disturbed.">Tidak membuat symlink `/system/bin/python3`, jadi modul `faapython` tidak terganggu.</p>
+            <p data-en="The Built-in variant creates no /system/bin/python3 symlink, so the faapython module is not disturbed.">Varian Built-in tidak membuat symlink `/system/bin/python3`, jadi modul `faapython` tidak terganggu.</p>
           </div>
           <div class="note">
             <strong data-en="No runtime pip">Tanpa pip runtime</strong>
@@ -257,8 +310,8 @@
           <li>
             <span class="step-num">1</span>
             <div>
-              <h3 data-en="Download the ZIP">Unduh ZIP</h3>
-              <p data-en="Grab faapyvim-v0.4.1.zip from the latest GitHub release.">Ambil `faapyvim-v0.4.1.zip` dari release GitHub terbaru.</p>
+              <h3 data-en="Download a ZIP">Unduh ZIP</h3>
+              <p data-en="Pick faapyvim_0.4.1_Built-in.zip (bundled Python) or faapyvim_0.4.1_single.zip (external Python) from the latest GitHub release.">Ambil `faapyvim_0.4.1_Built-in.zip` (Python dibundel) atau `faapyvim_0.4.1_single.zip` (Python luar) dari release GitHub terbaru.</p>
               <a class="text-link" href="https://github.com/FaaRamadhann/Faa-PyVim/releases/latest" data-en="Open latest release →">Buka release terbaru →</a>
             </div>
           </li>
@@ -266,7 +319,7 @@
             <span class="step-num">2</span>
             <div>
               <h3 data-en="Flash the module">Pasang modul</h3>
-              <p data-en="Install it from the Magisk, KernelSU, or APatch app. The installer verifies the runtime and imports.">Pasang lewat aplikasi Magisk, KernelSU, atau APatch. Installer memeriksa runtime dan import dependency.</p>
+              <p data-en="Install it from the Magisk, KernelSU, or APatch app. Built-in verifies the bundled runtime; Single checks that exactly one Python module is active and warns if it finds two or none.">Pasang lewat aplikasi Magisk, KernelSU, atau APatch. Built-in memeriksa runtime yang dibundel; Single memastikan hanya ada satu modul Python aktif dan memberi peringatan bila menemukan dua atau tidak ada.</p>
             </div>
           </li>
           <li>
@@ -373,15 +426,17 @@ pyvim notes.txt</code></pre>
             <pre class="code-block"><code><span class="t-dim"># from the repository root</span>
 python zip.py
 
-<span class="t-dim"># output</span>
-build/faapyvim-v0.4.1.zip</code></pre>
-            <p class="muted" data-en="The repository root is the module root: module.prop, customize.sh, META-INF/, and system/ are packed at the ZIP root.">Root repository adalah root modul: `module.prop`, `customize.sh`, `META-INF/`, dan `system/` dipaketkan di root ZIP.</p>
+<span class="t-dim"># output (both variants)</span>
+build/faapyvim_0.4.1_Built-in.zip
+build/faapyvim_0.4.1_single.zip</code></pre>
+            <p class="muted" data-en="Use --variant builtin or --variant single to build one package. The repository root is the module root: module.prop, customize.sh, META-INF/, and system/ are packed at the ZIP root.">Pakai `--variant builtin` atau `--variant single` untuk membangun satu paket. Root repository adalah root modul: `module.prop`, `customize.sh`, `META-INF/`, dan `system/` dipaketkan di root ZIP.</p>
           </div>
           <ul class="checklist">
-            <li data-en="All required files and runtime directories exist">Semua file wajib dan direktori runtime tersedia</li>
+            <li data-en="All required files and runtime directories exist (runtime only for Built-in)">Semua file wajib dan direktori runtime tersedia (runtime hanya untuk Built-in)</li>
             <li data-en="Interpreter is an AArch64 ELF (e_machine=183)">Interpreter adalah ELF AArch64 (`e_machine=183`)</li>
             <li data-en="Vendored versions match requirements-vendor.txt">Versi vendor cocok dengan `requirements-vendor.txt`</li>
             <li data-en="No __pycache__, bare python*, or stray libraries">Tidak ada `__pycache__`, `python*` telanjang, atau library liar</li>
+            <li data-en="Single ZIP contains no Python runtime at all">ZIP Single sama sekali tidak memuat runtime Python</li>
             <li data-en="LF-only shell scripts and safe ZIP paths">Shell script LF dan path ZIP aman</li>
             <li data-en="module.prop at ZIP root and executable bits preserved">`module.prop` di root ZIP dan executable bit dipertahankan</li>
           </ul>
@@ -412,7 +467,7 @@ build/faapyvim-v0.4.1.zip</code></pre>
         <div class="faq">
           <details>
             <summary data-en="Do I still need Faa Magisk Python?">Masih perlu Faa Magisk Python?</summary>
-            <p data-en="No. Python 3.14.7 is bundled inside this module. You only need Faa PyVim.">Tidak. Python 3.14.7 sudah dibundel di modul ini. Kamu hanya perlu Faa PyVim.</p>
+            <p data-en="Only for the Single variant, and only one of Faa Magisk Python (faapython) or Faa Python3 (faapythn). Built-in already bundles Python 3.14.7, so it needs no Python module.">Hanya untuk varian Single, dan cukup salah satu: Faa Magisk Python (`faapython`) atau Faa Python3 (`faapythn`). Varian Built-in sudah membundel Python 3.14.7, jadi tidak perlu modul Python.</p>
           </details>
           <details>
             <summary data-en="Does it replace vi or vim?">Apakah menimpa vi atau vim?</summary>
@@ -424,7 +479,7 @@ build/faapyvim-v0.4.1.zip</code></pre>
           </details>
           <details>
             <summary data-en="Does it work on x86_64?">Bisa jalan di x86_64?</summary>
-            <p data-en="Not with this release. The bundled CPython build is arm64-v8a only.">Belum untuk rilis ini. Build CPython yang dibundel hanya arm64-v8a.</p>
+            <p data-en="The Built-in variant cannot: its CPython build is arm64-v8a only. The Single variant follows whatever architecture the external Python module supports; this release documents arm64 only.">Varian Built-in belum bisa: build CPython-nya hanya arm64-v8a. Varian Single mengikuti arsitektur modul Python luar yang dipakai; rilis ini baru mendokumentasikan arm64.</p>
           </details>
           <details>
             <summary data-en="Can I disable auto-indent?">Bisa matikan auto-indent?</summary>
