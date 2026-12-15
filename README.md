@@ -267,39 +267,6 @@ byte UTF-8 mentah tanpa konversi newline dari OS. File non-kosong selalu
 diakhiri satu newline, sedangkan file yang isinya hanya satu baris kosong
 (`"\n"`) tetap dipertahankan.
 
-## Perubahan 0.4.1
-
-- **CLI auto-indent**: `pyvim --no-autoindent`, `-n-ai`, dan `-na` memulai
-  editor dengan auto-indent mati (setara `:set noautoindent`). Auto-indent
-  tetap aktif secara default dan masih bisa diubah lewat `:set ai` / `:set noai`.
-- Opsi baru muncul di `pyvim --help` dan epilog bantuan `-h`.
-- Tidak ada perubahan perilaku lain; 0.4.0 tetap menjadi basis fitur.
-
-## Perubahan 0.4.0
-
-Rilis ini membawa editing ala Vim yang jauh lebih lengkap:
-
-- **Operator + motion**: `d`, `y`, `c`, `>`, `<` mendukung `dw`, `d$`, `dd`,
-  `yy`, `cc`, `dgg`, `yG`, `>j`, `<<`, dan kombinasi linewise lainnya.
-- **Count**: `3w`, `2j`, `d2w`, `2dd`, `3G`, `5x`, `3~`, `2p`, dan count pada
-  mode Visual.
-- **Navigasi**: `gg`/`G`, `Enter`, serta perbaikan gerak `w`/`b`/`e` dan `$`.
-- **Editing baru**: `X`, `s`, `S`, `Y`, `J`, `~`, `r{karakter}`, dan
-  `r<Enter>`.
-- **Indentasi**: `>>`/`<<`, indent di Visual, `Tab`/`Shift+Tab`, dan
-  `autoindent` saat `Enter`.
-- **Opsi `:set`**: `tabstop`, `shiftwidth`, `expandtab`, `autoindent`,
-  `ignorecase`, `number`, `wrap`, `:set all`, serta bentuk `no...`.
-- **Pencarian**: `*`/`#` untuk kata di bawah kursor dan dukungan
-  `ignorecase` pada pencarian serta `:s`.
-- **Visual mode**: `o` menukar ujung selection, `p` mengganti selection
-  dengan register, serta `>`, `<`, `J`, dan `~`.
-- **Penyimpanan**: file non-kosong selalu ditulis dengan satu newline akhir;
-  buffer kosong dari file `"\n"` tidak berubah menjadi kosong.
-- **Paste + auto-indent**: indentasi hasil paste tidak lagi menumpuk
-  (perbaikan khusus 0.4.0).
-- Perbaikan bug: delete baris terakhir, paste linewise, replace karakter,
-  undo untuk `c`/`s`, dan cursor setelah menghapus karakter terakhir.
 
 ## Lisensi
 
