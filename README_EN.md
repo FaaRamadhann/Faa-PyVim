@@ -263,39 +263,6 @@ On save, PyVim normalizes `CRLF` and `CR` to `LF`, then writes raw UTF-8 bytes
 without any OS newline translation. Non-empty files always end with one
 newline, while a file containing only an empty line (`"\n"`) keeps that byte.
 
-## What's new in 0.4.1
-
-- **CLI auto-indent**: `pyvim --no-autoindent`, `-n-ai`, and `-na` start the
-  editor with auto-indent off (same as `:set noautoindent`). Auto-indent stays
-  on by default and can still be toggled with `:set ai` / `:set noai`.
-- The new option appears in `pyvim --help` and the `-h` epilog.
-- No other behavior changes; 0.4.0 remains the feature baseline.
-
-## What's new in 0.4.0
-
-This release brings much fuller Vim-style editing:
-
-- **Operators + motions**: `d`, `y`, `c`, `>`, `<` support `dw`, `d$`, `dd`,
-  `yy`, `cc`, `dgg`, `yG`, `>j`, `<<`, and other linewise combinations.
-- **Counts**: `3w`, `2j`, `d2w`, `2dd`, `3G`, `5x`, `3~`, `2p`, and counts in
-  Visual mode.
-- **Navigation**: `gg`/`G`, `Enter`, plus fixes for `w`/`b`/`e` and `$`.
-- **New editing keys**: `X`, `s`, `S`, `Y`, `J`, `~`, `r{char}`, and
-  `r<Enter>`.
-- **Indentation**: `>>`/`<<`, Visual indent, `Tab`/`Shift+Tab`, and
-  `autoindent` on `Enter`.
-- **`:set` options**: `tabstop`, `shiftwidth`, `expandtab`, `autoindent`,
-  `ignorecase`, `number`, `wrap`, `:set all`, and their `no...` forms.
-- **Search**: `*`/`#` for the word under the cursor and `ignorecase` support in
-  search and `:s`.
-- **Visual mode**: `o` swaps selection ends, `p` replaces the selection with
-  the register, plus `>`, `<`, `J`, and `~`.
-- **Saving**: non-empty files always get one final newline; an empty buffer
-  loaded from a `"\n"` file is not turned into a zero-byte file.
-- **Paste + auto-indent**: pasted indentation no longer stacks (the 0.4.0
-  fix).
-- Bug fixes: deleting the last line, linewise paste, character replace, undo
-  for `c`/`s`, and cursor placement after deleting the last character.
 
 ## License
 
