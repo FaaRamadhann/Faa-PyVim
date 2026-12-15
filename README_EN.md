@@ -3,7 +3,7 @@
 # Faa PyVim
 
 Magisk / KernelSU / APatch module for **PyVim v0.4.1**, a terminal-native
-modal text editor written in Python.
+mode-based text editor written in Python.
 
 Python 3.14.7 (arm64) and all dependencies are bundled. You do not need a
 separate Python module, and there is no `pip install` at runtime.
@@ -24,9 +24,9 @@ left untouched.
 
 ## Features
 
-- **Full modal set**: `NORMAL`, `INSERT`, `REPLACE`, `VISUAL`, and
+- **Full mode set**: `NORMAL`, `INSERT`, `REPLACE`, `VISUAL`, and
   `VISUAL LINE`.
-- **Modal navigation**: `h/j/k/l`, `w/b/e`, `0/^/$`, `gg`/`G`, `Enter`, arrow
+- **Mode-based navigation**: `h/j/k/l`, `w/b/e`, `0/^/$`, `gg`/`G`, `Enter`, arrow
   keys, and counts such as `3w`, `2j`, or `3G`.
 - **Editing**: `i`, `a`, `I`, `A`, `o`, `O`, `x`, `X`, `s`, `S`, `D`, `C`,
   `J`, `~`, `r{char}`, and `R`.

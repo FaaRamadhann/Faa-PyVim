@@ -3,4 +3,4 @@ name=Faa PyVim
 version=0.4.1
 versionCode=12
 author=Faa Ramadhan
-description=PyVim 0.4.1, editor teks modal terminal (operator d/y/c, count, indent, replace, search, visual, multi-buffer, opsi :set). CLI baru: --no-autoindent / -n-ai / -na. Python 3.14.7 arm64 dan dependency sudah dibundel; tidak perlu modul Python terpisah.
+description=PyVim 0.4.1, editor teks berbasis mode terminal (operator d/y/c, count, indent, replace, search, visual, multi-buffer, opsi :set). CLI baru: --no-autoindent / -n-ai / -na. Python 3.14.7 arm64 dan dependency sudah dibundel; tidak perlu modul Python terpisah.

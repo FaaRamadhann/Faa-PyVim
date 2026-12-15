@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Faa Ramadhan
 """
-PyVim - a single-file, terminal-native modal text editor.
+PyVim - a single-file, terminal-native mode-based text editor.
 
 Requirements:
     python -m pip install prompt_toolkit pygments
@@ -2565,7 +2565,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pyvim",
         description=(
-            "PyVim — a terminal-native modal text editor written in Python.\n"
+            "PyVim — a terminal-native mode-based text editor written in Python.\n"
             "Run without a filename to open an empty editing buffer."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
