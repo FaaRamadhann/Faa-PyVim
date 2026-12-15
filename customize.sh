@@ -32,7 +32,7 @@ RUNTIME_BIN="$MODPATH/system/bin/pyvim-python3.14"
 RUNTIME_HOME="$MODPATH/system/lib64/faapyvim"
 PYVIM_HOME="$MODPATH/system/etc/pyvim"
 
-if [ -x "$RUNTIME_BIN" ]; then
+if [ -f "$RUNTIME_BIN" ]; then
   VARIANT="Built-in"
   VARIANT_NOTE="Python 3.14.7 (arm64) bundled"
 else
