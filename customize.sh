@@ -26,7 +26,7 @@ fi
 ui_print " "
 ui_print "   =========================================="
 ui_print "      Faa PyVim v$MODVER"
-ui_print "      editor teks modal terminal"
+ui_print "      editor teks berbasis mode terminal"
 ui_print "      Python 3.14.7 (arm64) bundled"
 ui_print "      by Faa Ramadhan"
 ui_print "   =========================================="

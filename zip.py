@@ -67,7 +67,7 @@ EXECUTABLES = {
     *[f"system/bin/{name}" for name in COMMANDS],
 }
 
-EXCLUDE_DIRS = {".git", ".github", "build", "__pycache__", ".idea", ".vscode", "DOCS", "standalone"}
+EXCLUDE_DIRS = {".git", ".github", "build", "__pycache__", ".idea", ".vscode", "docs", "standalone"}
 EXCLUDE_FILES = {
     ".DS_Store",
     "Thumbs.db",
@@ -103,7 +103,7 @@ def should_skip(path: pathlib.Path, module_dir: pathlib.Path, out_zip: pathlib.P
     if path.resolve() == out_zip:
         return True
     rel = path.relative_to(module_dir)
-    if any(part in EXCLUDE_DIRS for part in rel.parts):
+    if any(part.lower() in EXCLUDE_DIRS for part in rel.parts):
         return True
     if path.is_file():
         if path.name in EXCLUDE_FILES:

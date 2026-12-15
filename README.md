@@ -2,7 +2,7 @@
 
 # Faa PyVim
 
-Modul Magisk / KernelSU / APatch untuk **PyVim v0.4.1**, editor teks modal
+Modul Magisk / KernelSU / APatch untuk **PyVim v0.4.1**, editor teks berbasis mode
 yang berjalan di terminal dan ditulis dengan Python.
 
 Python 3.14.7 (arm64) dan seluruh dependency sudah dibundel. Tidak perlu
@@ -26,7 +26,7 @@ utuh.
 
 - **Mode lengkap**: `NORMAL`, `INSERT`, `REPLACE`, `VISUAL`, dan
   `VISUAL LINE`.
-- **Navigasi modal**: `h/j/k/l`, `w/b/e`, `0/^/$`, `gg`/`G`, `Enter`, tombol
+- **Navigasi berbasis mode**: `h/j/k/l`, `w/b/e`, `0/^/$`, `gg`/`G`, `Enter`, tombol
   panah, dan count seperti `3w`, `2j`, atau `3G`.
 - **Editing**: `i`, `a`, `I`, `A`, `o`, `O`, `x`, `X`, `s`, `S`, `D`, `C`,
   `J`, `~`, `r{karakter}`, dan `R`.
