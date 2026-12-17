@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 Faa Ramadhan
 """
 PyVim - a single-file, terminal-native mode-based text editor.
 
@@ -16,10 +14,18 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import codecs
 import contextvars
+import errno
+import hashlib
+import os
 import re
+import secrets
+import stat
 import sys
-from dataclasses import dataclass
+from bisect import bisect_left
+from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -50,7 +56,7 @@ except ImportError:
 
 
 APP_NAME = "PyVim"
-VERSION = "0.4.1"
+VERSION = "0.5.1"
 
 # A terminal that does not support bracketed paste delivers pasted text as a
 # burst of ordinary key presses. Grouping a burst this large into one paste is
@@ -63,6 +69,734 @@ PASTE_BURST_MIN_KEYS = 8
 # reads can be joined before keys are dispatched. Typing is much slower than
 # this, so normal key presses still run as commands.
 PASTE_BURST_SETTLE = 0.03
+
+DEFAULT_ENCODING = "utf-8"
+DEFAULT_MAX_FILE_SIZE = 10 * 1024 * 1024
+DEFAULT_UNDO_LEVELS = 500
+DEFAULT_UNDO_MAX_CHARS = 50_000_000
+
+EOL_PATTERN = re.compile(r"\r\n|\r|\n")
+
+
+class FileLoadError(Exception):
+    """Raised when a file cannot be opened safely as an editable buffer."""
+
+
+class ExternalChangeError(Exception):
+    """Raised when a file changed on disk after this buffer loaded/saved it."""
+
+
+def parse_size(value: str) -> int:
+    """Parse a byte count such as ``1048576`` or ``10M`` (K/M/G suffix)."""
+    text = value.strip().upper()
+    suffix = text[-1:] if text else ""
+    multiplier = {"K": 1024, "M": 1024 ** 2, "G": 1024 ** 3}.get(suffix)
+    number = text[:-1] if multiplier else text
+    try:
+        parsed = int(number)
+    except ValueError as exc:
+        raise ValueError(f"invalid size: {value!r}") from exc
+    if parsed < 0:
+        raise ValueError(f"size must not be negative: {value!r}")
+    return parsed * (multiplier or 1)
+
+
+@dataclass
+class HistoryEntry:
+    """One undoable change: text and cursor before and after the change."""
+
+    before_text: str
+    before_cursor: int
+    after_text: str
+    after_cursor: int
+
+
+@dataclass
+class FileFingerprint:
+    """Identity of a file on disk, used for external modification checks."""
+
+    size: int
+    mtime_ns: int
+    inode: int
+    device: int
+    sha256: str
+
+
+def normalize_encoding(name: Optional[str]) -> str:
+    """Return the canonical codec name for *name* (default UTF-8)."""
+    candidate = (name or DEFAULT_ENCODING).strip()
+    if not candidate:
+        candidate = DEFAULT_ENCODING
+    try:
+        return codecs.lookup(candidate).name
+    except LookupError as exc:
+        raise FileLoadError(
+            f"unknown encoding {candidate!r}; use a Python codec name such as "
+            "utf-8, latin-1, cp1252, or utf-16"
+        ) from exc
+
+
+def _allows_nul_in_raw(encoding: str) -> bool:
+    return encoding.startswith(("utf-16", "utf-32"))
+
+
+def _looks_binary_text(text: str) -> bool:
+    """True when decoded text contains NUL or disallowed control characters.
+
+    Tabs, newlines, carriage returns, form feeds and vertical tabs are normal
+    text characters; other C0 controls and DEL indicate binary data that
+    should not be silently loaded as source text.
+    """
+    for char in text:
+        if char in "\t\n\r\f\v":
+            continue
+        code = ord(char)
+        if code < 0x20 or code == 0x7F:
+            return True
+    return False
+
+
+def decode_bytes(
+    raw: bytes, encoding: Optional[str], path: Path
+) -> tuple[str, str]:
+    """Strictly decode *raw* and report the effective encoding used on save.
+
+    UTF-8 is the default. A UTF-8 BOM is detected and preserved by switching
+    the effective codec to ``utf-8-sig``. Other encodings must be requested
+    explicitly. Decoding never uses ``errors="replace"``.
+    """
+    canonical = normalize_encoding(encoding)
+    decoder = canonical
+    effective = canonical
+
+    if canonical in ("utf-8", "utf-8-sig"):
+        if raw.startswith(b"\xef\xbb\xbf"):
+            decoder = "utf-8-sig"
+            effective = "utf-8-sig"
+        elif canonical == "utf-8-sig":
+            decoder = "utf-8-sig"
+            effective = "utf-8-sig"
+
+    try:
+        text = raw.decode(decoder, errors="strict")
+    except UnicodeError as exc:
+        offset = getattr(exc, "start", 0) or 0
+        bad_byte = raw[offset] if 0 <= offset < len(raw) else 0
+        raise FileLoadError(
+            f"cannot open '{path}': decoding as {canonical} failed at byte "
+            f"{offset} (0x{bad_byte:02x}): {exc}; file was not opened to "
+            "avoid data loss. Reopen it with an explicit encoding, for "
+            f"example: pyvim --encoding latin-1 '{path}' or "
+            f"pyvim --encoding utf-16 '{path}'"
+        ) from exc
+    except LookupError as exc:
+        raise FileLoadError(
+            f"cannot open '{path}': encoding {canonical!r} is not available"
+        ) from exc
+
+    return text, effective
+
+
+def _binary_error(path: Path) -> FileLoadError:
+    return FileLoadError(
+        f"cannot open '{path}': looks like a binary file (NUL/control bytes). "
+        "It was not opened as source text to avoid corruption or data loss."
+    )
+
+
+def split_line_terminators(text: str) -> tuple[str, list[str]]:
+    """Split decoded file text into canonical buffer text and terminators.
+
+    The canonical text always uses ``\\n`` between lines and drops a single
+    final terminator; ``terminators`` has one entry per canonical line: the
+    terminator that followed that line in the original file (the entry for
+    the last line is ``""`` when the file had no final newline).
+    """
+    parts = EOL_PATTERN.split(text)
+    separators = [match.group(0) for match in EOL_PATTERN.finditer(text)]
+
+    if text.endswith(("\n", "\r")):
+        # A trailing terminator produces one empty trailing part; that
+        # terminator is metadata for the preceding line, not a new line.
+        parts.pop()
+        final = separators.pop() if separators else ""
+    else:
+        final = ""
+
+    canonical = "\n".join(parts)
+    return canonical, separators + [final]
+
+
+def dominant_eol(terminators: list[str]) -> str:
+    """Return the most common non-empty terminator (first one wins ties)."""
+    counts: dict[str, int] = {}
+    order: list[str] = []
+    for term in terminators:
+        if not term:
+            continue
+        if term not in counts:
+            counts[term] = 0
+            order.append(term)
+        counts[term] += 1
+    if not order:
+        return "\n"
+    best = order[0]
+    for term in order[1:]:
+        if counts[term] > counts[best]:
+            best = term
+    return best
+
+
+def _match_lines_greedy(
+    base_lines: list[str],
+    current_lines: list[str],
+    a_lo: int,
+    a_hi: int,
+    b_lo: int,
+    b_hi: int,
+    matches: list[tuple[int, int]],
+) -> None:
+    """Match equal lines in order in linear time.
+
+    Used as the bounded fallback when a region has no unique anchor lines
+    (for example files made entirely of repeated/blank lines). Each base line
+    is consumed at most once; occurrence queues make the scan O(a + b).
+    """
+    occurrences: dict[str, deque[int]] = {}
+    for base_index in range(a_lo, a_hi):
+        occurrences.setdefault(base_lines[base_index], deque()).append(base_index)
+    cursor = a_lo
+    for current_index in range(b_lo, b_hi):
+        queue = occurrences.get(current_lines[current_index])
+        if not queue:
+            continue
+        while queue and queue[0] < cursor:
+            queue.popleft()
+        if queue:
+            base_index = queue.popleft()
+            matches.append((base_index, current_index))
+            cursor = base_index + 1
+
+
+def _match_line_pairs(
+    base_lines: list[str], current_lines: list[str]
+) -> list[tuple[int, int]]:
+    """Return monotonic (base_index, current_index) pairs of matching lines.
+
+    This is a patience-diff style matcher: common prefixes/suffixes and unique
+    anchors (longest increasing subsequence of unique line positions) are
+    matched first, recursively splitting the remaining regions. Regions
+    without unique anchors fall back to the linear greedy matcher above.
+    Recursion depth is capped so pathological inputs stay bounded and
+    practical even when every line is identical. Duplicate/moved lines are
+    resolved deterministically (in-order unique anchors first, then greedy
+    in-order occurrences, then the remaining baseline occurrences in order).
+    """
+    matches: list[tuple[int, int]] = []
+    max_depth = 32
+
+    def solve(
+        a_lo: int,
+        a_hi: int,
+        b_lo: int,
+        b_hi: int,
+        depth: int,
+    ) -> None:
+        while a_lo < a_hi and b_lo < b_hi and base_lines[a_lo] == current_lines[b_lo]:
+            matches.append((a_lo, b_lo))
+            a_lo += 1
+            b_lo += 1
+
+        suffix = 0
+        while (
+            a_lo < a_hi
+            and b_lo < b_hi
+            and base_lines[a_hi - 1] == current_lines[b_hi - 1]
+        ):
+            a_hi -= 1
+            b_hi -= 1
+            suffix += 1
+
+        if a_lo < a_hi and b_lo < b_hi:
+            if depth >= max_depth:
+                _match_lines_greedy(
+                    base_lines, current_lines, a_lo, a_hi, b_lo, b_hi, matches
+                )
+            else:
+                base_pos: dict[str, int] = {}
+                for base_index in range(a_lo, a_hi):
+                    line = base_lines[base_index]
+                    if line in base_pos:
+                        base_pos[line] = -1
+                    else:
+                        base_pos[line] = base_index
+                current_pos: dict[str, int] = {}
+                for current_index in range(b_lo, b_hi):
+                    line = current_lines[current_index]
+                    if line in current_pos:
+                        current_pos[line] = -1
+                    else:
+                        current_pos[line] = current_index
+
+                pairs = [
+                    (base_index, current_pos[line])
+                    for line, base_index in base_pos.items()
+                    if base_index >= a_lo
+                    and current_pos.get(line, -1) >= b_lo
+                ]
+                pairs.sort()
+                anchors: list[tuple[int, int]] = []
+                if pairs:
+                    tails: list[int] = []
+                    tail_indices: list[int] = []
+                    previous = [-1] * len(pairs)
+                    for pair_index, (_base_index, current_index) in enumerate(pairs):
+                        slot = bisect_left(tails, current_index)
+                        if slot == len(tails):
+                            tails.append(current_index)
+                            tail_indices.append(pair_index)
+                        else:
+                            tails[slot] = current_index
+                            tail_indices[slot] = pair_index
+                        previous[pair_index] = (
+                            tail_indices[slot - 1] if slot > 0 else -1
+                        )
+                    anchor_index = tail_indices[-1]
+                    while anchor_index != -1:
+                        anchors.append(pairs[anchor_index])
+                        anchor_index = previous[anchor_index]
+                    anchors.reverse()
+
+                if not anchors:
+                    _match_lines_greedy(
+                        base_lines,
+                        current_lines,
+                        a_lo,
+                        a_hi,
+                        b_lo,
+                        b_hi,
+                        matches,
+                    )
+                else:
+                    previous_base, previous_current = a_lo, b_lo
+                    for anchor_base, anchor_current in anchors:
+                        solve(
+                            previous_base,
+                            anchor_base,
+                            previous_current,
+                            anchor_current,
+                            depth + 1,
+                        )
+                        matches.append((anchor_base, anchor_current))
+                        previous_base = anchor_base + 1
+                        previous_current = anchor_current + 1
+                    solve(
+                        previous_base,
+                        a_hi,
+                        previous_current,
+                        b_hi,
+                        depth + 1,
+                    )
+
+        for offset in range(suffix):
+            matches.append((a_hi + offset, b_hi + offset))
+
+    solve(0, len(base_lines), 0, len(current_lines), 0)
+    return matches
+
+
+def reconcile_terminators(
+    base_lines: list[str],
+    base_terminators: list[str],
+    default_eol: str,
+    current_lines: list[str],
+    *,
+    preserve_final_newline: bool,
+    current_text: str,
+) -> list[str]:
+    """Reconstruct one terminator per current line from the saved baseline.
+
+    Policy (documented in README.md):
+
+    * Lines whose text still matches a line from the last load/save keep that
+      line's original terminator, including moved lines and mixed-EOL files.
+    * New or changed lines take the terminator of the previous line in the
+      current buffer (or the file's default EOL for the first line).
+    * A changed last line keeps the file's original final-newline status.
+      Appending a new line after the previous last line gives the new line
+      the previous line's terminator (or the default EOL).
+    * New unnamed buffers default to a final newline for non-empty content,
+      so ``:w file`` writes ``abc\\n``; an empty buffer writes an empty file.
+    """
+    count = len(current_lines)
+    if count == 0:
+        return []
+
+    fallback_eol = default_eol or "\n"
+    matched: list[Optional[str]] = [None] * count
+    used_base: set[int] = set()
+    base_index_at_current: dict[int, int] = {}
+
+    if base_lines:
+        for base_index, current_index in _match_line_pairs(base_lines, current_lines):
+            if (
+                base_index < 0
+                or base_index >= len(base_lines)
+                or current_index < 0
+                or current_index >= count
+                or base_index in used_base
+                or matched[current_index] is not None
+                or base_lines[base_index] != current_lines[current_index]
+            ):
+                continue
+            matched[current_index] = (
+                base_terminators[base_index]
+                if base_index < len(base_terminators)
+                else ""
+            )
+            used_base.add(base_index)
+            base_index_at_current[current_index] = base_index
+
+        # Lines that were moved or duplicated but are otherwise unchanged
+        # still deserve their original terminator. Keep a deque per text so
+        # repeated lines stay O(1) per match instead of quadratic.
+        remaining: dict[str, deque[int]] = {}
+        for base_index, line in enumerate(base_lines):
+            if base_index in used_base:
+                continue
+            remaining.setdefault(line, deque()).append(base_index)
+        for current_index, line in enumerate(current_lines):
+            if matched[current_index] is not None:
+                continue
+            candidates = remaining.get(line)
+            if not candidates:
+                continue
+            base_index = candidates.popleft()
+            matched[current_index] = (
+                base_terminators[base_index]
+                if base_index < len(base_terminators)
+                else ""
+            )
+            used_base.add(base_index)
+            base_index_at_current[current_index] = base_index
+
+    last_base_index = len(base_lines) - 1 if base_lines else -1
+    base_last_moved_up = any(
+        base_index == last_base_index and current_index < count - 1
+        for current_index, base_index in base_index_at_current.items()
+    )
+
+    resolved: list[str] = []
+    for index in range(count):
+        is_last = index == count - 1
+        previous = resolved[index - 1] if index > 0 else None
+        term = matched[index]
+
+        if term is not None:
+            if not is_last and not term:
+                term = previous or fallback_eol
+        else:
+            if is_last:
+                if not preserve_final_newline:
+                    if count == 1 and current_text == "":
+                        term = ""
+                    else:
+                        term = previous or fallback_eol
+                elif base_lines and not base_last_moved_up:
+                    term = base_terminators[-1] if base_terminators else ""
+                else:
+                    term = previous or fallback_eol
+            else:
+                term = previous or fallback_eol
+
+        if not isinstance(term, str):
+            term = fallback_eol
+        resolved.append(term)
+
+    return resolved
+
+
+def eol_label(terminators: list[str]) -> str:
+    kinds = {term for term in terminators if term}
+    if not kinds:
+        return "no EOL"
+    if kinds == {"\n"}:
+        return "LF"
+    if kinds == {"\r\n"}:
+        return "CRLF"
+    if kinds == {"\r"}:
+        return "CR"
+    return "mixed EOL"
+
+
+def canonical_path_key(path: Path) -> str:
+    """Normalised key used to detect duplicate buffer paths."""
+    expanded = path.expanduser()
+    try:
+        resolved = expanded.resolve(strict=False)
+    except OSError:
+        resolved = Path(os.path.abspath(str(expanded)))
+    return os.path.normcase(str(resolved))
+
+
+def fingerprint_path_key(path: Path) -> str:
+    """Key for the real target path (symlinks resolved) of a file."""
+    return os.path.normcase(os.path.realpath(str(path.expanduser())))
+
+
+def resolve_symlink_target(path: Path) -> Path:
+    """Return the real file to update, never the symlink itself."""
+    expanded = path.expanduser()
+    try:
+        if expanded.is_symlink():
+            return Path(os.path.realpath(str(expanded)))
+    except OSError:
+        pass
+    return expanded
+
+
+def make_fingerprint_from_stat(
+    info: os.stat_result, raw: bytes
+) -> FileFingerprint:
+    return FileFingerprint(
+        size=info.st_size,
+        mtime_ns=getattr(info, "st_mtime_ns", int(info.st_mtime * 1_000_000_000)),
+        inode=getattr(info, "st_ino", 0),
+        device=getattr(info, "st_dev", 0),
+        sha256=hashlib.sha256(raw).hexdigest(),
+    )
+
+
+def make_fingerprint(path: Path, raw: bytes) -> Optional[FileFingerprint]:
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return make_fingerprint_from_stat(info, raw)
+
+
+def _too_large_error(
+    path: Path, size: int, limit: int, *, at_least: bool = False
+) -> FileLoadError:
+    amount = f"at least {size} bytes" if at_least else f"{size} bytes"
+    return FileLoadError(
+        f"cannot open '{path}': file is too large "
+        f"({amount}; limit {limit} bytes). "
+        "It was not opened to protect file integrity. "
+        "Raise the limit with --max-file-size SIZE or "
+        f":set maxfilesize={size} and try again."
+    )
+
+
+def _file_metadata_key(info: os.stat_result) -> tuple[int, int, int, int]:
+    return (
+        getattr(info, "st_dev", 0),
+        getattr(info, "st_ino", 0),
+        info.st_size,
+        getattr(info, "st_mtime_ns", int(info.st_mtime * 1_000_000_000)),
+    )
+
+
+def _changed_while_loading_error(path: Path) -> FileLoadError:
+    return FileLoadError(
+        f"cannot open '{path}': file changed or was replaced while being "
+        "loaded; it was not opened to avoid an inconsistent buffer. Try again."
+    )
+
+
+def read_file_snapshot(
+    path: Path, max_size: int
+) -> tuple[bytes, FileFingerprint, int]:
+    """Open *path* once and read a consistent, size-limited snapshot.
+
+    Metadata comes from fstat on the same descriptor used for reading; the
+    configured limit is enforced both before and while reading (at most
+    max_size + 1 bytes are requested). After reading, fstat and the path are
+    checked again to detect in-place mutation or replacement during loading.
+    The fingerprint is built from the same stat metadata and bytes that were
+    read, so it cannot describe a different file than the loaded text.
+    """
+    flags = os.O_RDONLY
+    for optional_flag in ("O_BINARY", "O_CLOEXEC", "O_NONBLOCK"):
+        flag_value = getattr(os, optional_flag, 0)
+        if flag_value:
+            flags |= flag_value
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EPERM) and path.is_dir():
+            raise FileLoadError(
+                f"cannot open '{path}': not a regular file"
+            ) from exc
+        raise
+
+    try:
+        info_before = os.fstat(fd)
+        if not stat.S_ISREG(info_before.st_mode):
+            raise FileLoadError(f"cannot open '{path}': not a regular file")
+        if max_size and info_before.st_size > max_size:
+            raise _too_large_error(path, info_before.st_size, max_size)
+
+        chunks: list[bytes] = []
+        total = 0
+        limit = max_size + 1 if max_size else None
+        while True:
+            if limit is None:
+                want = 1024 * 1024
+            else:
+                want = min(1024 * 1024, limit - total)
+                if want <= 0:
+                    break
+            chunk = os.read(fd, want)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if limit is not None and total >= limit:
+                break
+        raw = b"".join(chunks)
+        if max_size and len(raw) > max_size:
+            # The extra byte was detected while reading: refuse immediately.
+            raise _too_large_error(path, len(raw), max_size, at_least=True)
+
+        info_after = os.fstat(fd)
+        if (
+            _file_metadata_key(info_before) != _file_metadata_key(info_after)
+            or info_after.st_size != len(raw)
+        ):
+            raise _changed_while_loading_error(path)
+    finally:
+        os.close(fd)
+
+    try:
+        path_info = os.stat(path)
+    except OSError as exc:
+        raise _changed_while_loading_error(path) from exc
+    if _file_metadata_key(path_info) != _file_metadata_key(info_after):
+        raise _changed_while_loading_error(path)
+
+    return raw, make_fingerprint_from_stat(info_after, raw), len(raw)
+
+
+def file_fingerprint(path: Path) -> Optional[FileFingerprint]:
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError:
+        return None
+    return FileFingerprint(
+        size=info.st_size,
+        mtime_ns=getattr(info, "st_mtime_ns", int(info.st_mtime * 1_000_000_000)),
+        inode=getattr(info, "st_ino", 0),
+        device=getattr(info, "st_dev", 0),
+        sha256=digest.hexdigest(),
+    )
+
+
+def _create_exclusive_temp_file(parent: Path, target_name: str) -> tuple[int, Path]:
+    """Create a new temp file in *parent* without clobbering existing files.
+
+    Requested mode 0o666 lets the kernel apply the process umask naturally
+    (unlike tempfile.mkstemp, which hard-codes 0o600). O_EXCL guarantees a
+    collision never truncates or overwrites an existing file. The global
+    process umask is never read or modified.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    for optional_flag in ("O_BINARY", "O_CLOEXEC", "O_NOFOLLOW"):
+        flag_value = getattr(os, optional_flag, 0)
+        if flag_value:
+            flags |= flag_value
+    for _ in range(100):
+        candidate = parent / f".{target_name}.{secrets.token_hex(8)}.tmp"
+        try:
+            fd = os.open(candidate, flags, 0o666)
+        except FileExistsError:
+            continue
+        return fd, candidate
+    raise FileExistsError(
+        f"could not create a unique temporary file in {parent}"
+    )
+
+
+def atomic_write_bytes(
+    target: Path,
+    data: bytes,
+    *,
+    verify: Optional[Callable[[], None]] = None,
+) -> None:
+    """Write *data* to *target* atomically, safe against symlinks and errors.
+
+    A temporary file is created in the target's directory with O_EXCL and
+    requested mode 0o666 (so the OS umask applies naturally to new files),
+    written, flushed, fsynced, given the target's existing permissions (if
+    any), and swapped in with ``os.replace``. ``verify`` is called right before
+    the replace (to re-check for external modification). On any failure the
+    temporary file is removed and the original target is left untouched.
+    Symlinks are resolved first so the symlink itself is preserved and its
+    target is updated.
+    """
+    real_target = resolve_symlink_target(target)
+    parent = real_target.parent
+
+    existing_mode: Optional[int]
+    try:
+        existing_info = real_target.stat()
+    except FileNotFoundError:
+        existing_info = None
+        existing_mode = None
+    else:
+        if stat.S_ISDIR(existing_info.st_mode):
+            raise IsADirectoryError(f"{real_target} is a directory")
+        existing_mode = stat.S_IMODE(existing_info.st_mode)
+
+    fd: Optional[int] = None
+    temp_path: Optional[Path] = None
+    try:
+        fd, temp_path = _create_exclusive_temp_file(parent, real_target.name)
+        with os.fdopen(fd, "wb") as handle:
+            fd = None
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+        if existing_mode is not None:
+            os.chmod(temp_path, existing_mode)
+
+        if verify is not None:
+            # Re-check external modification as late as possible, after the
+            # temp file is fully written but before the target is replaced.
+            verify()
+
+        os.replace(temp_path, real_target)
+        temp_path = None
+
+        if os.name == "posix":
+            # Best effort directory sync so the rename itself is durable.
+            try:
+                dir_fd = os.open(str(parent), os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if temp_path is not None:
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
 
 
 class PromptMargin(Margin):
@@ -86,9 +820,19 @@ class FileBuffer:
     text_area: TextArea
     saved_text: str = ""
     name: str = "[No Name]"
-    # True when an empty buffer should be written as a single newline
-    # (for example a file that originally contained only "\n").
+    # True when the saved file ends with a line terminator (or, for a new
+    # unnamed buffer, no terminator has been recorded yet).
     final_newline: bool = False
+    encoding: str = DEFAULT_ENCODING
+    default_eol: str = "\n"
+    # Metadata for the last loaded/saved representation. ``base_terminators``
+    # is aligned with ``base_lines`` (the canonical text split on "\n").
+    base_lines: list[str] = field(default_factory=lambda: [""])
+    base_terminators: list[str] = field(default_factory=lambda: [""])
+    preserve_final_newline: bool = False
+    fingerprint: Optional[FileFingerprint] = None
+    fingerprint_path: Optional[str] = None
+    load_warning: str = ""
 
     @property
     def modified(self) -> bool:
@@ -102,6 +846,11 @@ class PyVim:
         *,
         clean: bool = False,
         autoindent: bool = True,
+        encoding: Optional[str] = None,
+        max_file_size: int = DEFAULT_MAX_FILE_SIZE,
+        undo_levels: int = DEFAULT_UNDO_LEVELS,
+        undo_max_chars: int = DEFAULT_UNDO_MAX_CHARS,
+        create_ui: bool = True,
     ):
         self.mode = "NORMAL"
         self.message = f"PyVim {VERSION} — :help for commands"
@@ -111,11 +860,23 @@ class PyVim:
         self._search_reverse = False
         self.clean = clean
 
+        self._default_encoding = normalize_encoding(encoding)
+        self._max_file_size = max(0, int(max_file_size))
+        self._large_file_warning_size = (
+            max(1, self._max_file_size // 2)
+            if self._max_file_size
+            else 1_000_000
+        )
+        self._undo_levels = max(0, int(undo_levels))
+        self._undo_max_chars = max(0, int(undo_max_chars))
+
         self.buffers: list[FileBuffer] = []
         self.current_index = 0
-        self.undo_stacks: dict[int, list[str]] = {}
-        self.redo_stacks: dict[int, list[str]] = {}
+        self.undo_stacks: dict[int, list[HistoryEntry]] = {}
+        self.redo_stacks: dict[int, list[HistoryEntry]] = {}
         self._last_snapshot: dict[int, str] = {}
+        self._baseline_cursor: dict[int, int] = {}
+        self._history_chars: dict[int, int] = {}
 
         self._visual_anchor: Optional[int] = None
         self._visual_kind = "char"
@@ -128,10 +889,17 @@ class PyVim:
         # inherited indent is removed so indentation does not stack.
         self._auto_indent_state: Optional[tuple[int, str]] = None
 
+        self.app: Optional[Application] = None
+
         # Raw input accumulates here for a very short moment so a paste that
         # arrives in several reads can be treated as one atomic paste.
         self._pending_input_keys: list[KeyPress] = []
         self._pending_flush_handle: Optional[asyncio.TimerHandle] = None
+        # State-based input-idle tracking (also used by regression tests):
+        # busy stays True from an input send/read until every pending key has
+        # been dispatched and processed on the application event loop.
+        self._input_busy = False
+        self._input_saw_activity = False
 
         # Pending normal-mode input (counts, operators such as "d"/"y"/"c",
         # and two-key commands such as "gg" and "r").
@@ -153,10 +921,27 @@ class PyVim:
         if not paths:
             paths = [""]
 
+        seen_paths: set[str] = set()
         for item in paths:
+            dedupe_key: Optional[str] = None
+            if item:
+                try:
+                    dedupe_key = canonical_path_key(Path(item))
+                except OSError:
+                    dedupe_key = None
+                if dedupe_key is not None and dedupe_key in seen_paths:
+                    continue
             self._add_buffer(item)
+            if dedupe_key is not None:
+                seen_paths.add(dedupe_key)
 
-        self._build_ui()
+        if not self.buffers:
+            self._add_buffer("")
+
+        if create_ui:
+            self._build_ui()
+        if self.current.load_warning:
+            self.message = self.current.load_warning
 
     @property
     def editor(self) -> TextArea:
@@ -174,31 +959,68 @@ class PyVim:
     def register(self, value: str) -> None:
         self._register = value
 
-    def _add_buffer(self, filename: str) -> None:
+    def _add_buffer(
+        self, filename: str, *, encoding: Optional[str] = None
+    ) -> FileBuffer:
         path = Path(filename).expanduser() if filename else None
         text = ""
         name = str(path) if path is not None else "[No Name]"
         final_newline = False
+        effective_encoding = (
+            normalize_encoding(encoding)
+            if encoding is not None
+            else self._default_encoding
+        )
+        default_eol = "\n"
+        base_lines: list[str] = [""]
+        base_terminators: list[str] = [""]
+        preserve_final_newline = False
+        fingerprint: Optional[FileFingerprint] = None
+        fp_path: Optional[str] = None
+        load_warning = ""
 
         if path is not None:
+            fp_path = fingerprint_path_key(path)
             try:
-                if path.exists():
-                    if not path.is_file():
-                        raise IsADirectoryError(f"{path} is a directory")
-                    raw = (
-                        path.read_text(encoding="utf-8", errors="replace")
-                        .replace("\r\n", "\n")
-                        .replace("\r", "\n")
+                try:
+                    raw, fingerprint, size = read_file_snapshot(
+                        path, self._max_file_size
                     )
-                    ended_with_newline = raw.endswith("\n")
-                    if ended_with_newline:
-                        raw = raw[:-1]
-                    text = raw
-                    # A file containing only "\n" is an empty line and must
-                    # keep that newline when it is written back.
-                    final_newline = ended_with_newline and raw == ""
+                except FileNotFoundError:
+                    # The path does not exist yet: open a new empty buffer for
+                    # it. A file created later on disk is detected at save time.
+                    raw = None
+                if raw is not None:
+                    if size >= self._large_file_warning_size and size > 0:
+                        load_warning = (
+                            f"Warning: large file ({size} bytes); editing and "
+                            "saving may be slow"
+                        )
+                    requested = encoding if encoding is not None else self._default_encoding
+                    canonical_requested = normalize_encoding(requested)
+                    if (
+                        not _allows_nul_in_raw(canonical_requested)
+                        and b"\x00" in raw
+                    ):
+                        raise _binary_error(path)
+                    decoded, effective_encoding = decode_bytes(
+                        raw, requested, path
+                    )
+                    if _looks_binary_text(decoded):
+                        raise _binary_error(path)
+                    text, terminators = split_line_terminators(decoded)
+                    base_lines = text.split("\n")
+                    if len(terminators) != len(base_lines):
+                        # Defensive fallback: keep metadata aligned with text.
+                        terminators = ["\n"] * (len(base_lines) - 1) + [""]
+                    base_terminators = terminators
+                    default_eol = dominant_eol(terminators)
+                    final_newline = bool(terminators[-1])
+                    preserve_final_newline = True
+            except FileLoadError:
+                raise
             except OSError as exc:
-                raise SystemExit(f"PyVim: {exc}")
+                raise FileLoadError(f"cannot open '{path}': {exc}") from exc
 
         area = TextArea(
             text=text,
@@ -213,7 +1035,21 @@ class PyVim:
             style="class:editor",
         )
 
-        entry = FileBuffer(path, area, text, name, final_newline)
+        entry = FileBuffer(
+            path=path,
+            text_area=area,
+            saved_text=text,
+            name=name,
+            final_newline=final_newline,
+            encoding=effective_encoding,
+            default_eol=default_eol,
+            base_lines=base_lines,
+            base_terminators=base_terminators,
+            preserve_final_newline=preserve_final_newline,
+            fingerprint=fingerprint,
+            fingerprint_path=fp_path,
+            load_warning=load_warning,
+        )
         control = area.control
         if control.input_processors is None:
             control.input_processors = []
@@ -233,6 +1069,12 @@ class PyVim:
         self.undo_stacks[key] = []
         self.redo_stacks[key] = []
         self._last_snapshot[key] = text
+        self._baseline_cursor[key] = 0
+        self._history_chars[key] = 0
+        area.buffer.on_cursor_position_changed += (
+            lambda _buf, _key=key: self._on_buffer_cursor_changed(_key, _buf)
+        )
+        return entry
 
     @staticmethod
     def _make_lexer(path: Optional[Path]):
@@ -252,6 +1094,11 @@ class PyVim:
         if self.mode == "SEARCH":
             return "?" if self._search_reverse else "/"
         return ""
+
+    def _invalidate(self) -> None:
+        app = self.app
+        if app is not None:
+            app.invalidate()
 
     def _build_ui(self) -> None:
         self.status_control = FormattedTextControl(self._status_fragments)
@@ -367,7 +1214,7 @@ class PyVim:
         else:
             self.layout.focus(self.editor_window)
 
-        self.app.invalidate()
+        self._invalidate()
 
     def _set_buffer_text(
         self,
@@ -381,34 +1228,111 @@ class PyVim:
             bypass_readonly=True,
         )
 
+    def _on_buffer_cursor_changed(self, key: int, buf: Buffer) -> None:
+        """Track the cursor position while the buffer matches its baseline.
+
+        Undo/redo entries store the cursor before and after a change. While
+        the text is still at the last committed baseline (normal cursor
+        movement, before typing), the current cursor is the "before" cursor
+        for the next change. During an edit session the text already differs
+        from the baseline, so the stored "before" cursor is kept.
+        """
+        if key in self._last_snapshot and self._last_snapshot[key] == buf.text:
+            self._baseline_cursor[key] = buf.cursor_position
+
+    @staticmethod
+    def _history_cost(entry: HistoryEntry) -> int:
+        return max(len(entry.before_text), len(entry.after_text))
+
+    def _trim_history(self, key: int) -> None:
+        """Enforce the per-buffer undo level and memory limits."""
+        stack = self.undo_stacks[key]
+        while stack and self._undo_levels <= 0:
+            removed = stack.pop(0)
+            self._history_chars[key] -= self._history_cost(removed)
+        while stack and len(stack) > self._undo_levels:
+            removed = stack.pop(0)
+            self._history_chars[key] -= self._history_cost(removed)
+        if self._undo_max_chars > 0:
+            while stack and self._history_chars[key] > self._undo_max_chars:
+                removed = stack.pop(0)
+                self._history_chars[key] -= self._history_cost(removed)
+            redo = self.redo_stacks[key]
+            while redo and self._history_chars[key] > self._undo_max_chars:
+                removed = redo.pop(0)
+                self._history_chars[key] -= self._history_cost(removed)
+        if self._history_chars.get(key, 0) < 0:
+            self._history_chars[key] = 0
+
+    def _clear_redo(self, key: int) -> None:
+        redo = self.redo_stacks[key]
+        for removed in redo:
+            self._history_chars[key] -= self._history_cost(removed)
+        redo.clear()
+
+    def _push_undo(self, key: int, entry: HistoryEntry) -> None:
+        self._clear_redo(key)
+        self.undo_stacks[key].append(entry)
+        self._history_chars[key] += self._history_cost(entry)
+        self._trim_history(key)
+
+    def _push_redo(self, key: int, entry: HistoryEntry) -> None:
+        self.redo_stacks[key].append(entry)
+        self._history_chars[key] += self._history_cost(entry)
+        self._trim_history(key)
+
+    def _forget_buffer_state(self, entry: FileBuffer) -> None:
+        """Drop all undo/redo/history bookkeeping for a deleted buffer."""
+        key = id(entry)
+        self.undo_stacks.pop(key, None)
+        self.redo_stacks.pop(key, None)
+        self._last_snapshot.pop(key, None)
+        self._baseline_cursor.pop(key, None)
+        self._history_chars.pop(key, None)
+
+    def _apply_history_text(self, text: str, cursor_position: int) -> None:
+        """Apply an undo/redo state without creating a new history entry."""
+        entry = self.current
+        key = id(entry)
+        area = entry.text_area
+        cursor = max(0, min(cursor_position, len(text)))
+        self._set_buffer_text(area.buffer, text, cursor)
+        self._last_snapshot[key] = text
+        self._baseline_cursor[key] = cursor
+
     def _snapshot(self) -> None:
-        key = id(self.current)
-        now = self.current.text_area.text
+        entry = self.current
+        key = id(entry)
+        now = entry.text_area.text
         previous = self._last_snapshot.get(key, now)
 
         if now != previous:
-            stack = self.undo_stacks[key]
-            stack.append(previous)
-            if len(stack) > 500:
-                del stack[0]
-            self.redo_stacks[key].clear()
+            before_cursor = self._baseline_cursor.get(key, 0)
+            after_cursor = entry.text_area.buffer.cursor_position
+            self._push_undo(
+                key,
+                HistoryEntry(previous, before_cursor, now, after_cursor),
+            )
             self._last_snapshot[key] = now
+            self._baseline_cursor[key] = after_cursor
 
     def _replace_text(self, value: str, *, record_undo: bool = False) -> None:
         entry = self.current
         key = id(entry)
         area = entry.text_area
         old = area.text
+        cursor = area.buffer.cursor_position
 
         if record_undo and old != value:
-            stack = self.undo_stacks[key]
-            stack.append(old)
-            if len(stack) > 500:
-                del stack[0]
-            self.redo_stacks[key].clear()
+            before_cursor = self._baseline_cursor.get(key, cursor)
+            self._push_undo(
+                key,
+                HistoryEntry(old, before_cursor, value, cursor),
+            )
 
-        self._set_buffer_text(area.buffer, value, area.buffer.cursor_position)
+        self._set_buffer_text(area.buffer, value, cursor)
         self._last_snapshot[key] = value
+        self._baseline_cursor[key] = min(cursor, len(value))
 
     def _replace_char_at_cursor(self, ch: str) -> None:
         buf = self.current.text_area.buffer
@@ -447,13 +1371,13 @@ class PyVim:
         else:
             buf.delete_before_cursor()
 
-        self.app.invalidate()
+        self._invalidate()
 
     def _replace_delete(self) -> None:
         buf = self.current.text_area.buffer
         buf.delete(1)
         self._replace_origin.clear()
-        self.app.invalidate()
+        self._invalidate()
 
     def _replace_insert_text(self, data: str) -> None:
         """Paste text in Replace mode, overwriting one line at a time."""
@@ -500,7 +1424,7 @@ class PyVim:
             line = text[start:end]
             start += len(line) - len(line.lstrip())
         buf.cursor_position = start
-        self.app.invalidate()
+        self._invalidate()
 
     def _indent_unit(self) -> str:
         return "\t" if not self._expandtab else " " * self._shiftwidth
@@ -523,7 +1447,7 @@ class PyVim:
             buf.insert_text(chunk)
         # Do not snapshot here: Insert mode is committed as one undo step
         # when it ends, so Tab/Enter do not split an editing session.
-        self.app.invalidate()
+        self._invalidate()
 
     def _insert_newline(self) -> None:
         buf = self.current.text_area.buffer
@@ -539,7 +1463,7 @@ class PyVim:
         if self.mode == "INSERT" and indent:
             row = buf.document.cursor_position_row
             self._auto_indent_state = (row, indent)
-        self.app.invalidate()
+        self._invalidate()
 
     def _handle_auto_indent_insert(self, buf: Buffer) -> None:
         """Remove Enter's inherited indent if typed/pasted text has its own.
@@ -675,9 +1599,29 @@ class PyVim:
             return False
         return len({key_press.data for key_press in run}) == 1
 
+    def _begin_input_sync(self) -> None:
+        """Mark input as busy before a test harness sends keys."""
+        self._input_busy = True
+        self._input_saw_activity = False
+
+    def _input_is_idle(self) -> bool:
+        return (
+            not self._input_busy
+            and not self._pending_input_keys
+            and self._pending_flush_handle is None
+        )
+
+    def _mark_input_idle_after_processing(self) -> None:
+        if self._pending_input_keys or self._pending_flush_handle is not None:
+            return
+        if not self._input_saw_activity:
+            return
+        self._input_busy = False
+        self._input_saw_activity = False
+
     def _install_paste_burst_detection(self) -> None:
         """Debounce raw input and turn long bursts into one paste event."""
-        input_obj = self.app.input
+        input_obj = self.app.input if self.app is not None else None
         if input_obj is None or getattr(input_obj, "_pyvim_paste_wrapped", False):
             return
 
@@ -688,6 +1632,8 @@ class PyVim:
             keys = original_read_keys()
             if not keys:
                 return keys
+            self._input_busy = True
+            self._input_saw_activity = True
             self._pending_input_keys.extend(keys)
             self._schedule_pending_input_flush()
             return []
@@ -697,9 +1643,21 @@ class PyVim:
             if original_flush_keys is not None:
                 def flush_keys() -> list[KeyPress]:
                     keys = self._take_pending_input_keys()
-                    keys.extend(original_flush_keys())
+                    flushed = original_flush_keys()
+                    if flushed:
+                        keys.extend(flushed)
                     if not keys:
                         return keys
+                    self._input_busy = True
+                    self._input_saw_activity = True
+                    try:
+                        loop = asyncio.get_running_loop()
+                    except RuntimeError:
+                        loop = None
+                    if loop is not None:
+                        # Mark idle only after prompt_toolkit has fed and
+                        # processed the keys returned from this callback.
+                        loop.call_soon(self._mark_input_idle_after_processing)
                     return self._coalesce_paste_burst(keys)
 
                 input_obj.flush_keys = flush_keys
@@ -735,12 +1693,15 @@ class PyVim:
         self._pending_flush_handle = None
         keys = self._pending_input_keys
         self._pending_input_keys = []
-        if not keys or not self.app.is_running:
+        app = self.app
+        if not keys or app is None or not app.is_running:
             return
         keys = self._coalesce_paste_burst(keys)
-        processor = self.app.key_processor
+        self._input_saw_activity = True
+        processor = app.key_processor
         processor.feed_multiple(keys)
         processor.process_keys()
+        self._mark_input_idle_after_processing()
 
     def _open_line(self, *, above: bool) -> None:
         buf = self.current.text_area.buffer
@@ -772,7 +1733,7 @@ class PyVim:
         if replace:
             self._replace_origin.clear()
         self._indent_lines(row, row, outdent=True, snapshot=False)
-        self.app.invalidate()
+        self._invalidate()
 
     def _indent_lines(
         self,
@@ -913,7 +1874,7 @@ class PyVim:
         if operator == "y":
             # Yanking must not move the cursor (Vim keeps it in place).
             self.message = f"Yanked {len(selected)} character(s)"
-            self.app.invalidate()
+            self._invalidate()
             return
 
         if operator in (">", "<"):
@@ -1141,7 +2102,7 @@ class PyVim:
             self._visual_anchor,
             selection_type,
         )
-        self.app.invalidate()
+        self._invalidate()
 
     def _visual_range(self) -> tuple[int, int]:
         buf = self.current.text_area.buffer
@@ -1344,7 +2305,7 @@ class PyVim:
         if key.isdigit() and (self._count or key != "0"):
             self._count += key
             self.message = f"Count: {self._count}"
-            self.app.invalidate()
+            self._invalidate()
             return
         count = int(self._count) if self._count else 1
         self._count = ""
@@ -1361,7 +2322,7 @@ class PyVim:
         if key == "g":
             self._pending = "g"
             self.message = "g..."
-            self.app.invalidate()
+            self._invalidate()
             return
 
         if key == "y":
@@ -1507,7 +2468,7 @@ class PyVim:
             if key.isdigit() and (self._pending_digits or key != "0"):
                 self._pending_digits += key
                 self.message = f"{operator}{self._pending_digits}"
-                self.app.invalidate()
+                self._invalidate()
                 return
 
             if self._pending_digits:
@@ -1520,7 +2481,7 @@ class PyVim:
                 # Two-key motion "gg" after an operator (dgg, ygg, ...).
                 self._pending = operator + "g"
                 self.message = f"{operator}g..."
-                self.app.invalidate()
+                self._invalidate()
                 return
 
             if key == operator:
@@ -1569,7 +2530,7 @@ class PyVim:
         if key.isdigit() and (self._count or key != "0"):
             self._count += key
             self.message = f"Count: {self._count}"
-            self.app.invalidate()
+            self._invalidate()
             return
         explicit_count = bool(self._count)
         count = int(self._count) if self._count else 1
@@ -1581,21 +2542,21 @@ class PyVim:
             self._pending_count = count
             self._pending_digits = ""
             self.message = f"-- {key} --"
-            self.app.invalidate()
+            self._invalidate()
             return
 
         if key == "g":
             self._pending = "g"
             self._pending_count = count
             self.message = "g..."
-            self.app.invalidate()
+            self._invalidate()
             return
 
         if key == "r":
             self._pending = "r"
             self._pending_count = count
             self.message = "Replace character: press a key"
-            self.app.invalidate()
+            self._invalidate()
             return
 
         self._run_normal(key, count, explicit_count=explicit_count)
@@ -1743,32 +2704,52 @@ class PyVim:
             self.message = "-- REPLACE --"
 
     def undo(self) -> None:
-        key = id(self.current)
+        entry = self.current
+        key = id(entry)
         stack = self.undo_stacks[key]
 
         if not stack:
             self.message = "Already at oldest change"
             return
 
-        current = self.current.text_area.text
-        previous = stack.pop()
-        self.redo_stacks[key].append(current)
-        self._replace_text(previous)
+        if self.mode in ("VISUAL", "VISUAL LINE"):
+            # Undoing from Visual mode leaves Visual mode and drops the
+            # selection, so the restored cursor is not tied to a stale anchor.
+            self._set_mode("NORMAL")
+        self._clear_all_selections()
+
+        history = stack.pop()
+        self._history_chars[key] -= self._history_cost(history)
+
+        # Keep the original entry so redo restores the cursor position from
+        # right after the change (not wherever the cursor wandered before undo).
+        self._push_redo(key, history)
+        self._apply_history_text(history.before_text, history.before_cursor)
         self.message = "Undo"
+        self._invalidate()
 
     def redo(self) -> None:
-        key = id(self.current)
+        entry = self.current
+        key = id(entry)
         stack = self.redo_stacks[key]
 
         if not stack:
             self.message = "Already at newest change"
             return
 
-        current = self.current.text_area.text
-        next_text = stack.pop()
-        self.undo_stacks[key].append(current)
-        self._replace_text(next_text)
+        if self.mode in ("VISUAL", "VISUAL LINE"):
+            self._set_mode("NORMAL")
+        self._clear_all_selections()
+
+        history = stack.pop()
+        self._history_chars[key] -= self._history_cost(history)
+
+        self.undo_stacks[key].append(history)
+        self._history_chars[key] += self._history_cost(history)
+        self._trim_history(key)
+        self._apply_history_text(history.after_text, history.after_cursor)
         self.message = "Redo"
+        self._invalidate()
 
     def _open_command(self) -> None:
         self.command_buffer.text = ""
@@ -1807,62 +2788,135 @@ class PyVim:
         if index >= 0:
             buf.cursor_position = index
             self.message = f"Found: {pattern}"
-            self.app.invalidate()
+            self._invalidate()
         else:
             self.message = f"Pattern not found: {pattern}"
 
-    def _save(self, filename: Optional[str] = None) -> bool:
-        entry = self.current
-        target_path = (
-            Path(filename).expanduser()
-            if filename
-            else entry.path
+    def _external_change_message(self, target_path: Path) -> str:
+        return (
+            f'"{target_path}" changed on disk since it was loaded or last '
+            "saved; save cancelled. Use :w! to overwrite the disk file "
+            "explicitly, or reopen it to load the new version"
         )
 
+    def _verify_external_state(self, entry: FileBuffer, target_path: Path) -> None:
+        """Raise ExternalChangeError when the target differs from metadata."""
+        real_target = resolve_symlink_target(target_path)
+        current = file_fingerprint(real_target)
+        if entry.fingerprint is None:
+            if current is not None:
+                raise ExternalChangeError(
+                    f'"{target_path}" was created on disk since the buffer was '
+                    "opened; save cancelled. Use :w! to overwrite it explicitly"
+                )
+            return
+        if current is None:
+            raise ExternalChangeError(
+                f'"{target_path}" was deleted, renamed, or replaced on disk '
+                "since it was loaded or last saved; save cancelled. Use :w! "
+                "to recreate/overwrite it explicitly"
+            )
+        if current != entry.fingerprint:
+            raise ExternalChangeError(self._external_change_message(target_path))
+
+    def _save_buffer(
+        self,
+        entry: FileBuffer,
+        filename: Optional[str] = None,
+        *,
+        force: bool = False,
+        quiet: bool = False,
+    ) -> bool:
+        target_path = Path(filename).expanduser() if filename else entry.path
         if target_path is None:
             self.message = "No file name. Use :w filename"
             return False
 
+        buffer = entry.text_area
+        text = buffer.text
+        current_lines = text.split("\n")
+        terminators = reconcile_terminators(
+            entry.base_lines,
+            entry.base_terminators,
+            entry.default_eol,
+            current_lines,
+            preserve_final_newline=entry.preserve_final_newline,
+            current_text=text,
+        )
+        serialized = "".join(
+            line + term for line, term in zip(current_lines, terminators)
+        )
         try:
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-
-            buffer = entry.text_area.buffer
-            content = (
-                buffer.text
-                .replace("\r\n", "\n")
-                .replace("\r", "\n")
+            data = serialized.encode(entry.encoding, errors="strict")
+        except (UnicodeEncodeError, LookupError) as exc:
+            self.message = (
+                f'Write error: cannot encode "{target_path}" as '
+                f"{entry.encoding}: {exc}"
             )
+            return False
 
-            # The buffer text no longer contains the final line terminator.
-            # Non-empty buffers are always written with one, matching Vim.
-            if content:
-                data = content + "\n"
-            else:
-                data = "\n" if entry.final_newline else ""
-            target_path.write_bytes(data.encode("utf-8"))
+        same_file = entry.path is not None and (
+            fingerprint_path_key(entry.path)
+            == fingerprint_path_key(target_path)
+        )
 
-            # Update buffer metadata only after the write succeeds.
-            if content != buffer.text:
-                self._set_buffer_text(
-                    buffer,
-                    content,
-                    buffer.cursor_position,
-                )
+        def verify() -> None:
+            if same_file and not force:
+                self._verify_external_state(entry, target_path)
 
-            entry.path = target_path
-            entry.name = str(target_path)
-            entry.text_area.lexer = self._make_lexer(target_path)
-            entry.saved_text = content
-            entry.final_newline = data.endswith("\n")
-
-            self.message = f'"{target_path}" written (LF)'
-            return True
-
+        try:
+            parent = target_path.parent
+            if str(parent) not in ("", "."):
+                parent.mkdir(parents=True, exist_ok=True)
+            # Fail fast before writing a temporary file, then re-check right
+            # before the atomic replace in case the file changed meanwhile.
+            verify()
+            atomic_write_bytes(
+                target_path,
+                data,
+                verify=verify if same_file and not force else None,
+            )
+        except ExternalChangeError as exc:
+            self.message = f"WARNING: {exc}"
+            return False
         except OSError as exc:
             self.message = f"Write error: {exc}"
             return False
 
+        real_target = resolve_symlink_target(target_path)
+        entry.path = target_path
+        entry.name = str(target_path)
+        entry.text_area.lexer = self._make_lexer(target_path)
+        entry.saved_text = text
+        entry.base_lines = current_lines
+        entry.base_terminators = terminators
+        entry.default_eol = dominant_eol(terminators)
+        entry.final_newline = bool(terminators and terminators[-1])
+        entry.preserve_final_newline = True
+        entry.fingerprint = file_fingerprint(real_target)
+        entry.fingerprint_path = fingerprint_path_key(target_path)
+        entry.load_warning = ""
+
+        if not quiet:
+            self.message = (
+                f'"{target_path}" written ({eol_label(terminators)}, '
+                f"{entry.encoding})"
+            )
+        return True
+
+    def _save(
+        self,
+        filename: Optional[str] = None,
+        *,
+        force: bool = False,
+        quiet: bool = False,
+    ) -> bool:
+        return self._save_buffer(
+            self.current, filename, force=force, quiet=quiet
+        )
+
     def _open_file(self, filename: str) -> None:
+        filename = filename.strip()
         if not filename:
             self.message = "Usage: :e filename"
             return
@@ -1870,9 +2924,12 @@ class PyVim:
         path = Path(filename).expanduser()
 
         try:
-            resolved = path.resolve()
+            wanted_key = canonical_path_key(path)
             for i, entry in enumerate(self.buffers):
-                if entry.path and entry.path.resolve() == resolved:
+                if (
+                    entry.path is not None
+                    and canonical_path_key(entry.path) == wanted_key
+                ):
                     self._switch_buffer(i)
                     self.message = f"Buffer {i + 1}: {entry.name}"
                     return
@@ -1881,13 +2938,73 @@ class PyVim:
             return
 
         try:
-            self._add_buffer(filename)
-        except SystemExit as exc:
-            self.message = str(exc.code or f"Unable to open: {filename}")
+            entry = self._add_buffer(filename)
+        except FileLoadError as exc:
+            self.message = str(exc)
             return
 
         self._switch_buffer(len(self.buffers) - 1)
-        self.message = f"Opened {filename}"
+        self.message = entry.load_warning or f"Opened {filename}"
+
+    def _delete_buffer(self, index: int, *, force: bool = False) -> None:
+        if not 0 <= index < len(self.buffers):
+            self.message = "Invalid buffer number"
+            return
+
+        entry = self.buffers[index]
+        if entry.modified and not force:
+            self.message = (
+                f'Buffer {index + 1} "{entry.name}" has unsaved changes. '
+                "Use :bd! to discard them or write the buffer first"
+            )
+            return
+
+        deleted_name = entry.name
+        if entry is self.current:
+            # Commit any pending Insert/Replace session text to history
+            # before the buffer (and its history) is discarded.
+            self._snapshot()
+
+        self._clear_all_selections()
+        self.buffers.pop(index)
+        self._forget_buffer_state(entry)
+
+        if not self.buffers:
+            self._add_buffer("")
+            self.current_index = 0
+        elif index < self.current_index:
+            self.current_index -= 1
+        elif self.current_index >= len(self.buffers):
+            self.current_index = len(self.buffers) - 1
+        # Deleting the current buffer in the middle keeps current_index,
+        # which now points at the next buffer.
+
+        self.mode = "NORMAL"
+        self._replace_origin.clear()
+        self._refresh_layout()
+        self.message = f'Buffer {index + 1} "{deleted_name}" deleted'
+
+    def _write_all(self, *, force: bool = False) -> bool:
+        targets = [entry for entry in self.buffers if entry.modified]
+        if not targets:
+            self.message = "No modified buffers to write"
+            return True
+
+        written = 0
+        errors: list[str] = []
+        for entry in targets:
+            if self._save_buffer(entry, force=force, quiet=True):
+                written += 1
+            else:
+                errors.append(self.message or f"failed: {entry.name}")
+        if errors:
+            self.message = (
+                f"wall: wrote {written} buffer(s), "
+                f"{len(errors)} failed: " + "; ".join(errors)
+            )
+            return False
+        self.message = f"{written} buffer(s) written"
+        return True
 
     def _switch_buffer(self, new_index: int) -> None:
         if not self.buffers:
@@ -1928,8 +3045,23 @@ class PyVim:
         elif command in ("q!", "quit!"):
             self._quit_editor(force=True)
 
+        elif command in ("qall", "qa", "quitall"):
+            self._quit_editor(force=False)
+
+        elif command in ("qall!", "qa!", "quitall!"):
+            self._quit_editor(force=True)
+
+        elif command in ("wall", "wa"):
+            self._write_all(force=False)
+
+        elif command in ("wall!", "wa!"):
+            self._write_all(force=True)
+
         elif command in ("w", "write"):
             self._save()
+
+        elif command in ("w!", "write!"):
+            self._save(force=True)
 
         elif command == "wq":
             # Save current buffer, then refuse to exit if another buffer
@@ -1943,8 +3075,14 @@ class PyVim:
             elif self._save():
                 self._quit_editor(force=False)
 
-        elif command.startswith("w "):
-            self._save(command[2:].strip())
+        elif command.startswith(("w ", "write ")):
+            self._save(command.split(maxsplit=1)[1].strip())
+
+        elif command.startswith(("w! ", "write! ")):
+            self._save(
+                command.split(maxsplit=1)[1].strip(),
+                force=True,
+            )
 
         elif command == "e":
             self.message = "Usage: :e filename"
@@ -1957,6 +3095,14 @@ class PyVim:
 
         elif command in ("bp", "bprev"):
             self._switch_buffer(self.current_index - 1)
+
+        elif re.fullmatch(r"b(?:d(?:elete)?)(!)?(?:\s+\d+)?", command):
+            match = re.fullmatch(r"b(?:d(?:elete)?)(!)?(?:\s+(\d+))?", command)
+            force = bool(match and match.group(1))
+            index = self.current_index
+            if match and match.group(2):
+                index = int(match.group(2)) - 1
+            self._delete_buffer(index, force=force)
 
         elif command in ("ls", "buffers"):
             names = [
@@ -1989,7 +3135,7 @@ class PyVim:
             self.message = (
                 "i/a/o/O insert | R replace | d/y/c/</> operators | "
                 "counts, dd/yy/cc, gg/G, J, ~, r | / ? search, n/N next | "
-                "paste keeps indent | :set all"
+                ":w :w! :wall :q :qall :bd :bn :bp | :set all"
             )
 
         elif command.isdigit():
@@ -2054,6 +3200,9 @@ class PyVim:
                     flags.append("no" + name)
             return (
                 f"tabstop={self._tabstop} shiftwidth={self._shiftwidth} "
+                f"maxfilesize={self._max_file_size} "
+                f"undolevels={self._undo_levels} "
+                f"undomaxchars={self._undo_max_chars} "
                 + " ".join(flags)
             )
 
@@ -2072,6 +3221,31 @@ class PyVim:
                     self._tabstop = number
                 else:
                     self._shiftwidth = number
+                return f"{name}={number}"
+
+            if name in ("maxfilesize", "undolevels", "undomaxchars"):
+                try:
+                    number = (
+                        parse_size(value)
+                        if name == "maxfilesize"
+                        else int(value)
+                    )
+                except ValueError:
+                    return f"Invalid value for {name}: {value}"
+                if number < 0:
+                    return f"{name} must not be negative"
+                if name == "maxfilesize":
+                    self._max_file_size = number
+                    self._large_file_warning_size = (
+                        max(1, number // 2) if number else 1_000_000
+                    )
+                elif name == "undolevels":
+                    self._undo_levels = number
+                else:
+                    self._undo_max_chars = number
+                if name != "maxfilesize":
+                    for key in list(self.undo_stacks):
+                        self._trim_history(key)
                 return f"{name}={number}"
 
             if name in self._TOGGLE_ATTRIBUTES:
@@ -2097,6 +3271,13 @@ class PyVim:
         if name in ("tabstop", "shiftwidth"):
             return f"{name}={self._option_value(name)}"
 
+        if name == "maxfilesize":
+            return f"{name}={self._max_file_size}"
+        if name == "undolevels":
+            return f"{name}={self._undo_levels}"
+        if name == "undomaxchars":
+            return f"{name}={self._undo_max_chars}"
+
         if name in self._TOGGLE_ATTRIBUTES:
             if query:
                 value = self._option_value(name)
@@ -2113,7 +3294,7 @@ class PyVim:
 
         messages = [self._apply_option(token) for token in tokens]
         self.message = "; ".join(message for message in messages if message)
-        self.app.invalidate()
+        self._invalidate()
 
     def _substitute(self, command: str) -> None:
         # Supports literal :s/old/new[/g] on the current line and
@@ -2178,7 +3359,7 @@ class PyVim:
         position = sum(len(line) + 1 for line in lines[:number - 1])
         self.current.text_area.buffer.cursor_position = position
         self.message = f"Line {number}"
-        self.app.invalidate()
+        self._invalidate()
 
     def _quit_editor(self, force: bool = False) -> None:
         modified = [
@@ -2187,16 +3368,17 @@ class PyVim:
 
         if modified and not force:
             self.message = (
-                "Unsaved changes. Use :q! to discard "
-                "or save all modified buffers before quitting"
+                f"Unsaved changes in {len(modified)} buffer(s). "
+                "Use :qall! (or :q!) to discard, save them, or use :wall"
             )
             return
 
         self._exit_requested = True
 
         # Application.exit() is only valid while the application is running.
-        if self.app.is_running:
-            self.app.exit()
+        app = self.app
+        if app is not None and app.is_running:
+            app.exit()
 
     def _register_bindings(self) -> None:
         kb = self.kb
@@ -2245,7 +3427,7 @@ class PyVim:
 
             self._snapshot()
             self.message = f"Pasted {len(data)} character(s)"
-            self.app.invalidate()
+            self._invalidate()
 
         @kb.add(
             Keys.BracketedPaste,
@@ -2270,7 +3452,7 @@ class PyVim:
             self._snapshot()
 
             self.message = f"Pasted {len(data)} character(s)"
-            self.app.invalidate()
+            self._invalidate()
 
         @kb.add(
             "enter",
@@ -2351,7 +3533,7 @@ class PyVim:
                     self._replace_insert_text(data)
                     self._snapshot()
                     self.message = f"Pasted {len(data)} character(s)"
-                    self.app.invalidate()
+                    self._invalidate()
 
             elif key in (Keys.ControlM, Keys.ControlJ):
                 buf.insert_text("\n")
@@ -2550,15 +3732,105 @@ class PyVim:
         def previous_buffer(event):
             self._switch_buffer(self.current_index - 1)
 
+    def _cleanup_input_session(self) -> None:
+        handle = self._pending_flush_handle
+        self._pending_flush_handle = None
+        if handle is not None:
+            try:
+                handle.cancel()
+            except Exception:
+                pass
+        self._pending_input_keys.clear()
+        self._input_busy = False
+        self._input_saw_activity = False
+        self._pending = None
+        self._pending_count = 1
+        self._pending_digits = ""
+        self._auto_indent_state = None
+        app = self.app
+        if app is not None:
+            try:
+                app.key_processor.empty_queue()
+            except Exception:
+                pass
+
     def run(self) -> None:
         if self._exit_requested:
             return
-
+        if self.app is None:
+            self._build_ui()
+        app = self.app
+        assert app is not None
         self._install_paste_burst_detection()
         try:
-            self.app.run()
+            app.run()
         except (KeyboardInterrupt, EOFError):
             pass
+        finally:
+            self._cleanup_input_session()
+
+
+def _encoding_type(value: str) -> str:
+    try:
+        return normalize_encoding(value)
+    except FileLoadError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _size_type(value: str) -> int:
+    try:
+        return parse_size(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _nonnegative_int_type(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer: {value!r}") from exc
+    if number < 0:
+        raise argparse.ArgumentTypeError(f"must not be negative: {value!r}")
+    return number
+
+
+def _config_commands(path_text: str) -> list[tuple[int, str]]:
+    """Read an Ex-command config file: one command per line.
+
+    Blank lines and lines whose first non-blank character is a double quote
+    are ignored. A leading colon is optional. The file is always UTF-8.
+    """
+    path = Path(path_text).expanduser()
+    try:
+        content = path.read_bytes().decode("utf-8", errors="strict")
+    except OSError as exc:
+        raise FileLoadError(f"cannot read config file '{path}': {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise FileLoadError(
+            f"cannot decode config file '{path}' as UTF-8: {exc}"
+        ) from exc
+
+    commands: list[tuple[int, str]] = []
+    for number, raw_line in enumerate(content.splitlines(), 1):
+        line = raw_line.strip()
+        if not line or line.startswith('"'):
+            continue
+        if line.startswith(":"):
+            line = line[1:].strip()
+        if line:
+            commands.append((number, line))
+    return commands
+
+
+_CONFIG_ERROR_PREFIXES = (
+    "Not an editor command",
+    "Unknown option",
+    "Invalid value",
+    "Usage:",
+    "No file name",
+    "Pattern not found",
+    "Empty search pattern",
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2566,15 +3838,24 @@ def build_parser() -> argparse.ArgumentParser:
         prog="pyvim",
         description=(
             "PyVim — a terminal-native mode-based text editor written in Python.\n"
-            "Run without a filename to open an empty editing buffer."
+            "Run without a filename to open an empty editing buffer.\n\n"
+            "Files are opened strictly as UTF-8 (with optional UTF-8 BOM,\n"
+            "preserved on save) unless --encoding is given. Invalid bytes,\n"
+            "binary files, and files larger than --max-file-size are refused\n"
+            "instead of being silently corrupted. Line endings (LF, CRLF, CR,\n"
+            "mixed) and the presence/absence of a final newline are preserved.\n"
+            "Saves are atomic (temp file + fsync + replace) and refuse to\n"
+            "overwrite a file that changed on disk unless :w! is used."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Examples:
   pyvim                         Open an empty editor
   pyvim main.py                 Open a file
   pyvim main.py notes.txt       Open multiple files as buffers
-  pyvim --clean main.py         Start with default settings
+  pyvim --clean main.py         Start with default settings (ignores config)
   pyvim --no-autoindent main.py Start without auto-indent
+  pyvim --encoding latin-1 f.txt  Open a non-UTF-8 file explicitly
+  pyvim --max-file-size 2M f.txt  Lower/raise the 10 MiB large-file limit
 
 Normal-mode keys:
   i/a/o/O       Enter Insert mode (o/O auto-indent)
@@ -2589,8 +3870,8 @@ Normal-mode keys:
   J             Join lines
   ~             Toggle character case
   r{char}       Replace character(s)
-  u / Ctrl+Z    Undo
-  Ctrl+Y        Redo
+  u / Ctrl+Z    Undo (restores cursor; one Insert/Replace session = one step)
+  Ctrl+Y        Redo (restores cursor)
   p/P           Paste register
   v/V           Visual selection (character/line)
   y             Copy selection (also Ctrl+C)
@@ -2607,19 +3888,54 @@ Insert/Replace keys:
   Tab           Insert tab/spaces (honours tabstop and expandtab)
   Shift+Tab     Outdent the current line
   Enter         New line with auto-indent
-  Paste         Indent hasil paste tidak menumpuk (auto-indent aman)
+  Paste         Pasted text keeps its own indentation (auto-indent safe)
   Ctrl+S        Save
   Ctrl+N/P      Next/previous buffer
 
 Ex commands:
-  :w, :q, :wq, :q!, :x, :e FILE, :bn, :bp, :ls, :buffer N
+  :w [FILE]     Write current buffer (atomic; creates missing parent dirs)
+  :w! [FILE]    Force write, bypassing external-modification detection
+  :wall, :wa    Write all modified buffers (:wall! forces)
+  :q, :q!       Quit (refuses if any buffer is modified; ! discards)
+  :qall, :qa    Quit after checking every buffer (:qall! discards all)
+  :wq, :x       Write current buffer, then quit if all buffers are saved
+  :e FILE       Open FILE as a buffer (or switch to it if already open)
+  :bd, :bd!     Delete current buffer (:bd! discards unsaved changes)
+  :bn, :bp      Next/previous buffer
+  :ls, :buffers List buffers; :buffer N switch to buffer N
   :set number, :set nonumber, :set wrap, :set nowrap
   :set tabstop=8, :set shiftwidth=4, :set expandtab/noexpandtab
-  :set autoindent/noautoindent, :set ignorecase/noignorecase, :set all
-  :s/old/new/, :%s/old/new/g, :{line}, :help
+  :set autoindent/noautoindent, :set ignorecase/noignorecase
+  :set maxfilesize=SIZE, :set undolevels=N, :set undomaxchars=N
+  :set all, :s/old/new/, :%s/old/new/g, :{line}, :help
 
-Reserved CLI options (accepted for compatibility):
-  --noplugin, --config PATH, -u FILE
+File integrity:
+  Encoding: UTF-8 by default; a UTF-8 BOM is detected and preserved. Use
+    --encoding ENCODING (any Python codec name) for other files. Decoding is
+    strict: invalid bytes, binary data, and oversize files are never opened
+    as editable text. Saving keeps the buffer's encoding (no silent change).
+  Line endings: unchanged lines keep their original LF/CRLF/CR terminator
+    (mixed files stay mixed); new/changed lines use the previous line's
+    terminator (or the file's dominant EOL for the first line); a changed
+    last line keeps the file's original final-newline status.
+  External changes: each buffer fingerprints size+mtime+inode+sha256; :w
+    cancels with a warning if the file was changed, replaced, deleted, or
+    created on disk, and re-checks right before os.replace. Use :w! to force.
+  Atomic save: temp file in the target directory, flush+fsync, preserve
+    existing permissions, os.replace; symlinks are followed so the symlink
+    stays and its target is updated; temp files are cleaned up on failure.
+
+Undo/redo:
+  Per-buffer history; undo/redo restore cursor positions; one Insert or
+  Replace session (including a paste) is one step; a new change after undo
+  clears the redo branch. Limits: undolevels (default 500) and undomaxchars
+  (default 50000000) can be changed with :set.
+
+Configuration:
+  No config file is loaded automatically. --config PATH / -u FILE load an
+  Ex-command file (UTF-8, one command per line, \'"\' comments); --clean
+  ignores them. --noplugin is accepted for compatibility; PyVim has no
+  plugin system. --cmd COMMAND runs an Ex command before the UI starts.
 """,
     )
 
@@ -2633,7 +3949,10 @@ Reserved CLI options (accepted for compatibility):
     parser.add_argument(
         "--clean",
         action="store_true",
-        help="start without user configuration (no config is loaded yet)",
+        help=(
+            "start with default settings and ignore --config/-u "
+            "(no config file is loaded automatically)"
+        ),
     )
     parser.add_argument(
         "--no-autoindent",
@@ -2643,20 +3962,60 @@ Reserved CLI options (accepted for compatibility):
         help="start with auto-indent disabled (same as :set noautoindent)",
     )
     parser.add_argument(
+        "--encoding",
+        metavar="ENCODING",
+        type=_encoding_type,
+        default=None,
+        help=(
+            "encoding used to open files and save new buffers "
+            "(default: utf-8; UTF-8 BOM is preserved)"
+        ),
+    )
+    parser.add_argument(
+        "--max-file-size",
+        metavar="SIZE",
+        type=_size_type,
+        default=DEFAULT_MAX_FILE_SIZE,
+        help=(
+            "refuse to open files larger than SIZE bytes (K/M/G suffix "
+            f"allowed; default {DEFAULT_MAX_FILE_SIZE})"
+        ),
+    )
+    parser.add_argument(
+        "--undo-levels",
+        metavar="N",
+        type=_nonnegative_int_type,
+        default=DEFAULT_UNDO_LEVELS,
+        help=f"maximum undo steps per buffer (default {DEFAULT_UNDO_LEVELS})",
+    )
+    parser.add_argument(
+        "--undo-max-chars",
+        metavar="N",
+        type=_nonnegative_int_type,
+        default=DEFAULT_UNDO_MAX_CHARS,
+        help=(
+            "approximate per-buffer undo memory budget in characters "
+            f"(default {DEFAULT_UNDO_MAX_CHARS})"
+        ),
+    )
+    parser.add_argument(
         "--noplugin",
         action="store_true",
-        help="reserved; plugins are not implemented",
+        help="accepted for compatibility; PyVim has no plugin system",
     )
     parser.add_argument(
         "--config",
         metavar="PATH",
-        help="reserved; configuration loading is not implemented",
+        help="load Ex commands from PATH at startup (ignored with --clean)",
     )
     parser.add_argument(
         "-u",
         metavar="FILE",
         dest="vimrc",
-        help="reserved; configuration loading is not implemented",
+        help=(
+            "alias for --config FILE; load Ex commands at startup "
+            "(ignored with --clean)"
+        ),
     )
     parser.add_argument(
         "--cmd",
@@ -2669,6 +4028,22 @@ Reserved CLI options (accepted for compatibility):
     return parser
 
 
+def _run_startup_config(
+    editor: PyVim, config_path: str
+) -> bool:
+    """Execute config commands; return True if an exit was requested."""
+    for number, command in _config_commands(config_path):
+        editor._execute_command(command)
+        if editor._exit_requested:
+            return True
+        if editor.message.startswith(_CONFIG_ERROR_PREFIXES):
+            raise FileLoadError(
+                f"config {config_path!r} line {number} "
+                f"({command}): {editor.message}"
+            )
+    return False
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -2678,16 +4053,34 @@ def main(argv: Optional[list[str]] = None) -> int:
             args.files,
             clean=args.clean,
             autoindent=not args.no_autoindent,
+            encoding=args.encoding,
+            max_file_size=args.max_file_size,
+            undo_levels=args.undo_levels,
+            undo_max_chars=args.undo_max_chars,
+            create_ui=False,
         )
 
-        for command in args.cmd:
-            editor._execute_command(command)
-            if editor._exit_requested:
-                break
+        if not args.clean:
+            config_paths = [
+                path for path in (args.config, args.vimrc) if path
+            ]
+            for config_path in config_paths:
+                if _run_startup_config(editor, config_path):
+                    break
 
+        if not editor._exit_requested:
+            for command in args.cmd:
+                editor._execute_command(command)
+                if editor._exit_requested:
+                    break
+
+        # If startup commands requested exit, no UI/terminal I/O is created.
         editor.run()
         return 0
 
+    except FileLoadError as exc:
+        print(f"PyVim: {exc}", file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         return 130
     except Exception as exc:

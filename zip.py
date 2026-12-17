@@ -50,12 +50,15 @@ DESCRIPTIONS = {
     "builtin": (
         "PyVim {version} varian Built-in: editor teks berbasis mode terminal. "
         "Python 3.14.7 arm64 + dependency dibundel; tidak perlu modul Python. "
-        "CLI: --no-autoindent / -n-ai / -na."
+        "Integritas file: EOL campuran dipertahankan, encoding ketat, simpan "
+        "atomik, proteksi perubahan eksternal."
     ),
     "single": (
         "PyVim {version} varian Single: editor teks berbasis mode terminal. "
         "Tanpa Python bundled; butuh Faa Magisk Python ATAU Faa Python3 "
-        "(pasang salah satu saja). CLI: --no-autoindent / -n-ai / -na."
+        "(pasang salah satu saja). Integritas file: EOL campuran "
+        "dipertahankan, encoding ketat, simpan atomik, proteksi perubahan "
+        "eksternal."
     ),
 }
 

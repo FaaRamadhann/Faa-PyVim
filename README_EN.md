@@ -2,12 +2,21 @@
 
 # Faa PyVim
 
-Magisk / KernelSU / APatch module for **PyVim v0.4.1**, a terminal-native
+Magisk / KernelSU / APatch module for **PyVim v0.5.1**, a terminal-native
 mode-based text editor written in Python.
 
 Python 3.14.7 (arm64) and all dependencies are bundled in the **Built-in**
 variant. The **Single** variant ships without Python and uses an external
 Python module. There is no `pip install` at runtime in either variant.
+
+Release 0.5.1 focuses on reliability and performance: fast EOL reconciliation
+for files with thousands of repeated lines, atomic save without touching the
+process umask, file loading through a single descriptor with an enforced size
+limit and identity checks, cleaner application lifecycle handling, and
+headless `--cmd` execution without the non-TTY warning. All 0.5.0 features are
+preserved: file integrity (strict decoding, UTF-8 BOM, per-line EOL, atomic
+save, external-modification protection, symlinks), cursor-aware undo/redo,
+multiple buffers, large-file/binary protection, and `--config`/`-u`.
 
 ## Variants
 
@@ -16,8 +25,8 @@ the `faapyvim` module id, so installing the other replaces it.
 
 | Variant | ZIP | Contents |
 | --- | --- | --- |
-| **Built-in** | `faapyvim_0.4.1_Built-in.zip` | Python 3.14.7 (arm64) + dependencies bundled. No external Python module needed. |
-| **Single** | `faapyvim_0.4.1_single.zip` | No Python. Requires an external Python module. |
+| **Built-in** | `faapyvim_0.5.1_Built-in.zip` | Python 3.14.7 (arm64) + dependencies bundled. No external Python module needed. |
+| **Single** | `faapyvim_0.5.1_single.zip` | No Python. Requires an external Python module. |
 
 The **Single** variant uses `python3` from one of these modules:
 
@@ -53,8 +62,9 @@ left untouched.
 - **Vim operators**: `d`, `y`, `c`, `>`, `<` with motions (`dw`, `d$`, `dd`,
   `yy`, `cc`, `dgg`, `>j`, `<<`, and more).
 - **Indentation**: `>>`/`<<`, `>`/`<` in Visual, `Tab`/`Shift+Tab` in
-  Insert/Replace, `autoindent` on `Enter`, plus `tabstop`, `shiftwidth`, and
-  `expandtab` options.
+  Insert/Replace, `autoindent` on `Enter` (on by default; disable with
+  `--no-autoindent`/`-n-ai`/`-na` or `:set noautoindent`), plus `tabstop`,
+  `shiftwidth`, and `expandtab` options.
 - **Visual selection**: `v` (character) and `V` (line), then `y` to copy,
   `d`/`x` to cut, `c` to cut and enter Insert, `p` to paste over the
   selection, `o` to swap ends, and `>`/`<`/`J`/`~`.
@@ -63,23 +73,34 @@ left untouched.
   is unavailable, the internal register still works.
 - **Bracketed paste**: pasted multiline text does not copy the previous line's
   indentation, `CRLF`/`CR` are normalized to `LF`, and auto-indent no longer
-  stacks when pasting.
+  stacks when pasting. A large paste is a single undo step.
 - **Replace mode**: `R` overwrites characters under the cursor;
   `Backspace` restores the original character, and `Delete`/`Tab`/paste work.
-- **Undo/redo**: `u`, `Ctrl+Z`, `Ctrl+Y`, with count support.
-- **Multiple buffers**: `:bn`, `:bp`, `:ls`, `:buffer N`, `Ctrl+N`, `Ctrl+P`.
+- **Undo/redo**: `u`, `Ctrl+Z`, `Ctrl+Y`, with count support. History is
+  independent per buffer, stores cursor position before/after each change, and
+  is bounded by `--undo-levels` / `--undo-max-chars`.
+- **Multiple buffers**: `:e FILE`, `:bn`, `:bp`, `:ls`/`:buffers`,
+  `:buffer N`, `:bd`/`:bd!`, `Ctrl+N`, `Ctrl+P`.
 - **Search**: `/` forward, `?` backward, `*`/`#` for the word under the cursor,
   `n`/`N`, and `ignorecase`.
 - **Substitute**: `:s/old/new/` and `:%s/old/new/g`, including `ignorecase`.
 - **Options**: `:set number`, `:set wrap`, `:set tabstop=8`,
   `:set shiftwidth=4`, `:set expandtab`, `:set autoindent`,
-  `:set ignorecase`, `:set all`, and their `no...` forms.
+  `:set ignorecase`, `:set all`, and their `no...` forms, plus `maxfilesize`,
+  `undolevels`, `undomaxchars`.
 - **Goto line**: `:{number}`, `gg`, `G`, or `{count}G`.
-- **Always save LF**: `CRLF`/`CR` are normalized when writing, and non-empty
-  files always end with one newline.
-- **CLI**: `--clean`, `--cmd`, `--no-autoindent` (aliases `-n-ai`, `-na`),
-  plus compatibility flags `--noplugin`, `--config PATH`, and `-u FILE`
-  (configuration loading is not implemented).
+- **File integrity**: strict decoding, preserved UTF-8 BOM, preserved mixed EOL
+  (LF/CRLF/CR) and final-newline state, atomic save, external-modification
+  protection, symlink support, and byte-for-byte round-trip of empty files,
+  `\n`-only files, and trailing blank lines.
+- **Large-file/binary safety**: `--max-file-size` (default 10 MiB), loading
+  through one descriptor with the size limit enforced during reading and
+  before/after identity checks, a large-file warning, and binary rejection.
+- **CLI**: `--clean`, `--cmd`, `--no-autoindent` (`-n-ai`, `-na`),
+  `--encoding`, `--max-file-size`, `--undo-levels`, `--undo-max-chars`,
+  `--config PATH`/`-u FILE`, `--noplugin` (no-op), `--help`, `--version`.
+  When `--cmd`/config requests exit before the UI, PyVim runs headless without
+  terminal initialization and without the non-TTY warning.
 
 ## Bundled Python runtime (Built-in)
 
@@ -123,12 +144,12 @@ If the bundled interpreter or stdlib is missing, the launcher exits with code
 
 ## Install
 
-1. Pick a ZIP: `faapyvim_0.4.1_Built-in.zip` or `faapyvim_0.4.1_single.zip`.
+1. Pick a ZIP: `faapyvim_0.5.1_Built-in.zip` or `faapyvim_0.5.1_single.zip`.
 2. Install it from the Magisk / KernelSU / APatch app.
 3. Reboot so `/system/bin` and `/system/lib64` mounts are active.
 4. For Single, make sure one Python module (`faapython` or `faapythn`) is
    installed and **only one** is active.
-5. Run `pyvim --version`.
+5. Run `pyvim --version` to confirm the version is `0.5.1`.
 
 The installer detects the variant: Built-in verifies the bundled runtime and
 imports, while Single looks for Python modules, warns when it finds two or
@@ -146,8 +167,8 @@ python zip.py
 Output (both variants):
 
 ```text
-build/faapyvim_0.4.1_Built-in.zip
-build/faapyvim_0.4.1_single.zip
+build/faapyvim_0.5.1_Built-in.zip
+build/faapyvim_0.5.1_single.zip
 ```
 
 The ZIP contains `module.prop` at its root (not inside a nested folder), and
@@ -168,6 +189,7 @@ python zip.py --variant single -o test.zip
 - all required files exist (runtime only for Built-in);
 - the bundled interpreter is an AArch64 ELF (`e_machine=183`);
 - vendored dependency versions match `requirements-vendor.txt`;
+- `module.prop` version matches `VERSION` in `system/etc/pyvim/pyvim.py`;
 - no `__pycache__` is included;
 - no bare `python*` interpreter is installed into `/system/bin`;
 - libraries only exist under `system/lib64/faapyvim/`;
@@ -204,6 +226,8 @@ pyvim main.py         # open a file
 pyvim a.py b.txt      # multiple buffers
 pyvim --no-autoindent main.py     # start without auto-indent
 pyvim --cmd 'set number' main.py  # run a command before the UI
+pyvim input.txt --cmd '%s/old/new/g' --cmd w --cmd q   # headless
+pyvim --config startup.exrc main.py
 pynvim main.py        # alias
 pyvi main.py          # alias
 pyvim --help
@@ -270,13 +294,16 @@ pyvim --version
 
 | Command | Action |
 | --- | --- |
-| `:w`, `:w file` | Write |
+| `:w`, `:w file`, `:w! [file]` | Write (optionally force / to another file) |
 | `:q`, `:q!` | Quit / force quit |
+| `:qall`, `:qa`, `:qall!`, `:quitall` | Quit all buffers (checks unsaved changes) |
 | `:wq` | Write and quit |
 | `:x` | Write if modified, then quit |
-| `:e file` | Open file |
+| `:wall`, `:wa`, `:wall!` | Write every modified buffer |
+| `:e file` | Open a file / switch to an existing buffer |
 | `:bn`, `:bp` | Next/previous buffer |
-| `:ls`, `:buffer N` | List/select buffer |
+| `:ls`, `:buffers`, `:buffer N` | List/select buffer |
+| `:bd`, `:bd! [N]` | Delete buffer (refused when modified without `!`) |
 | `:set number`, `:set nonumber` | Show/hide line numbers |
 | `:set wrap`, `:set nowrap` | Enable/disable wrapping |
 | `:set tabstop=8` | Tab width |
@@ -284,17 +311,182 @@ pyvim --version
 | `:set expandtab`, `:set noexpandtab` | Spaces instead of tabs / real tabs |
 | `:set autoindent`, `:set noautoindent` | Auto-indent on Enter |
 | `:set ignorecase`, `:set noignorecase` | Case-insensitive search |
+| `:set maxfilesize=SIZE` | File size limit (0 = unlimited) |
+| `:set undolevels=N`, `:set undomaxchars=N` | Per-buffer undo limits |
 | `:set all` | Show every option |
-| `:s/old/new/`, `:%s/old/new/g` | Substitute |
+| `:s/old/new/`, `:%s/old/new/g` | Substitute (literal, not regex) |
 | `:{number}` | Jump to line |
 | `:help` | Short help |
 
-## Line endings
+## Command-line options
 
-On save, PyVim normalizes `CRLF` and `CR` to `LF`, then writes raw UTF-8 bytes
-without any OS newline translation. Non-empty files always end with one
-newline, while a file containing only an empty line (`"\n"`) keeps that byte.
+| Option | Action |
+| --- | --- |
+| `FILE ...` | Open one or more files as buffers (duplicates are opened once) |
+| `-v`, `--version` | Print `pyvim 0.5.1` and exit |
+| `--clean` | Start with default settings; ignore `--config`/`-u` |
+| `--no-autoindent`, `-n-ai`, `-na` | Start with auto-indent disabled |
+| `--encoding ENCODING` | Encoding for open/save (default `utf-8`, UTF-8 BOM preserved) |
+| `--max-file-size SIZE` | Refuse files larger than SIZE bytes (default 10 MiB; `K`/`M`/`G`; `0` = unlimited) |
+| `--undo-levels N` | Maximum undo steps per buffer (default 500; `0` disables) |
+| `--undo-max-chars N` | Per-buffer undo memory budget in characters (default 50,000,000) |
+| `--config PATH`, `-u FILE` | Load an Ex-command file at startup (UTF-8, one command per line, `"` comment, optional `:`); failures report the line number and exit 1 |
+| `--cmd COMMAND` | Execute an Ex command before entering the UI (repeatable) |
+| `--noplugin` | Accepted for compatibility; no plugin system |
 
+Invalid arguments, unknown encodings, or malformed sizes exit with code 2.
+Startup file/config errors print `PyVim: ...` to stderr and exit with code 1
+before the UI.
+
+## File integrity
+
+### Encoding
+
+- Files are decoded **strictly**. Invalid bytes are never replaced with
+  `U+FFFD`, and binary data is never silently loaded as text.
+- Default encoding is UTF-8. A UTF-8 BOM is detected automatically and
+  preserved on save (`utf-8-sig`). Any other encoding (including BOM-less
+  UTF-16 or legacy code pages) must be selected explicitly with
+  `--encoding ENCODING`; PyVim never guesses.
+- On a decode failure the file is not added as a writable buffer. PyVim prints
+  an error with the byte offset and encoding and shows how to reopen, e.g.
+  `pyvim --encoding latin-1 'file.txt'`. Existing buffers are untouched when
+  `:e FILE` fails.
+- Saving uses the buffer's encoding (UTF-8 BOM files keep their BOM; latin-1
+  files stay latin-1). Encoding is never silently changed on save. If text
+  cannot be encoded, the save fails and the file on disk is left untouched.
+
+### Line endings and final newline
+
+- LF, CRLF, CR, and mixed line endings are preserved. Internally the editor
+  buffer uses `\n`; on-disk terminators are stored as per-line metadata.
+- **Unchanged lines keep their original terminator**, including in mixed-EOL
+  files and when lines move or are duplicated. A line that had no terminator
+  because it was the last line gets the previous line's terminator (or the
+  file's dominant EOL) if it stops being last.
+- **New or changed lines** take the terminator of the previous line in the
+  current buffer; the first line uses the file's dominant EOL (first seen EOL
+  wins ties, default `\n`).
+- **Final newline** presence/absence is preserved. A changed last line keeps
+  the file's original final-newline status. If a line is appended after the
+  original last line, the new last line uses the previous line's terminator
+  (or the dominant EOL).
+- Existing files round-trip byte-for-byte when unmodified. New unnamed buffers
+  write non-empty text with a final `\n`; an empty buffer writes an empty file.
+- Empty files, newline-only files (`\n`), and trailing blank lines (`a\n\n`)
+  round-trip exactly.
+- **Reconciliation algorithm (0.5.1)**: a patience-diff style matcher: common
+  prefix/suffix, then unique anchor lines via longest increasing subsequence,
+  recursively splitting gaps, with a bounded-depth linear greedy fallback for
+  regions without unique anchors (e.g. thousands of identical/blank lines). It
+  replaces `difflib.SequenceMatcher`, which was quadratic on repetitive input.
+  Unchanged lines keep their exact terminators; duplicate/moved lines follow a
+  deterministic policy (in-order unique anchors first, then in-order greedy
+  occurrences, then the first unused baseline occurrence of the same text).
+
+### Atomic save
+
+`:w [FILE]` / `:w! [FILE]` write atomically:
+
+1. A temporary file (`.NAME.<random>.tmp`) is created in the target directory
+   with `os.open(..., O_WRONLY | O_CREAT | O_EXCL, 0o666)` (plus platform
+   flags such as `O_BINARY`/`O_CLOEXEC`/`O_NOFOLLOW` where available). `O_EXCL`
+   never clobbers an existing file; requested mode `0o666` lets the OS apply
+   the current umask naturally. The global process umask is never read or
+   modified.
+2. All encoded bytes are written, flushed, and `fsync()`ed.
+3. Existing file permissions are copied to the temp file before replacement;
+   new files keep the mode the kernel granted from `0o666` under the active
+   umask (Windows has no POSIX permission bits/umask).
+4. Before replacement, the external-modification check is re-run (see below).
+5. `os.replace()` swaps the temp file into place; POSIX also best-effort syncs
+   the parent directory. On Windows the replace uses the platform's atomic file
+   replace semantics.
+
+On any failure (permission error, disk full, missing/non-directory parent,
+failed `fsync`, failed `os.replace`, external modification) the temporary file
+is removed, the original target is left unchanged, and the buffer stays marked
+modified. Saving to a nested path creates missing parent directories (a
+documented difference from Vim).
+
+**Symlinks:** saving through a symlink resolves the symlink and replaces the
+real target file in its own directory, so the symlink stays and keeps pointing
+to the updated target.
+
+### External modification detection
+
+Each loaded/saved file is fingerprinted with size, `mtime_ns`, inode/device
+(where available), and a SHA-256 content hash. Before `:w` writes a temp file
+and again immediately before `os.replace`, PyVim checks the target:
+
+- Content/size/mtime/metadata changed → save is cancelled with a warning
+  naming the file; the disk file is not touched and the buffer stays modified.
+- File deleted, renamed, or replaced → save is cancelled.
+- A buffer for a not-yet-existing path finds a file created on disk → save is
+  cancelled.
+
+`:w!` explicitly forces the write and bypasses the check. `:wq`, `:x`, `:wall`,
+and `:qall` never imply force: `:wq` does not quit if the write is cancelled,
+and `:wall!` / `:bd!` / `:qall!` require typing `!` explicitly. `:wall` reports
+per-buffer failures and keeps going.
+
+## Undo and redo
+
+- History is independent per buffer and stores the buffer text plus cursor
+  position before and after each change. `u` / `Ctrl+Z` restore the cursor
+  position before the change; `Ctrl+Y` (redo) restores the cursor position
+  after the change.
+- One Insert or Replace session is one undo step (Enter, Tab, auto-indent, and
+  a bracketed/raw paste inside that session are grouped). Visual-change and
+  line operators are one step each. A large paste is a single undo step.
+- A new change after undo clears the redo branch. Undo/redo leave Visual mode
+  and clear selections instead of leaving stale anchors.
+- Limits are configurable with `--undo-levels` / `--undo-max-chars` or
+  `:set undolevels=N` / `:set undomaxchars=N`; the oldest entries are dropped
+  first when a limit is exceeded.
+- History is snapshot-based (full text per step), chosen over a delta engine
+  because it is simpler and safe for all existing operations; the memory
+  budget bounds it.
+
+## Large files and binary safety
+
+- Files larger than `--max-file-size` (default 10 MiB) are refused before being
+  loaded into a writable buffer; the limit can be raised per run or
+  interactively with `:set maxfilesize=SIZE`.
+- **Single-descriptor snapshot (0.5.1):** each file is opened once, metadata is
+  obtained with `fstat` on that descriptor, and bytes are read through the same
+  descriptor. When a limit is active, at most `maxfilesize + 1` bytes are
+  requested; detecting the extra byte refuses the file immediately. After
+  reading, `fstat` and the path are checked again so in-place mutation,
+  truncation, or replacement during loading is rejected instead of producing a
+  mixed buffer or fingerprint. The fingerprint is computed from the exact stat
+  metadata and bytes read; `--max-file-size 0`/`:set maxfilesize=0` means
+  unlimited.
+- Files at or above half the limit (or 1,000,000 bytes when unlimited) still
+  open but show a "Warning: large file" message; saving keeps full integrity.
+- A file containing NUL bytes (for non-UTF-16/32 encodings) or disallowed C0
+  control characters / DEL after decoding is rejected as binary and is not
+  opened as source text. Invalid UTF-8 binaries are rejected by strict decoding.
+  Rejected files are never modified.
+
+## Configuration and headless mode
+
+- PyVim never auto-loads a config file.
+- `--config PATH` / `-u FILE` load an Ex-command file: UTF-8, one command per
+  line, blank lines ignored, `"` at the first non-blank character starts a
+  comment, an optional leading `:` is accepted. Valid Ex commands (`set`, `:w`,
+  etc.) execute in order on startup; a bad command aborts startup with
+  `config PATH line N (...)` and exit 1.
+- `--clean` ignores `--config`/`-u` (even if the file is missing).
+- `--cmd COMMAND` runs additional Ex commands after config and before the UI.
+- **Headless startup (0.5.1):** if startup commands/config request exit before
+  the interactive UI is needed (for example
+  `pyvim input.txt --cmd '%s/old/new/g' --cmd w --cmd q`), PyVim does not
+  construct the interactive prompt_toolkit application, so no non-TTY warning
+  or terminal initialization is emitted. Interactive sessions still create the
+  full UI and report real terminal/runtime errors normally.
+- There is no plugin system; `--noplugin` is accepted for CLI compatibility and
+  documented as a no-op.
 
 ## License
 
@@ -318,8 +510,15 @@ Full notices are in `system/etc/pyvim/runtime/NOTICE.txt`,
 
 ## Notes
 
-- Validated statically and with host Python 3.15.2; on-device execution was not
-  possible because no Android device was attached via adb.
+- Validated statically and with host Python 3.15.2 (178/178 tests passed,
+  including the 10,000-line EOL benchmark, umask/atomic-save tests, large-file
+  race tests, application lifecycle, and the headless `--cmd` subprocess test);
+  on-device execution was not possible because no Android device was attached
+  via adb.
+- POSIX mode-bit assertions (umask 077/022) are guarded by `os.name == "posix"`
+  and have not run on the Windows host; on Windows the tests still verify
+  bytes, that the file is created, and that `os.umask` is never called by the
+  save path.
 - Bundling the runtime adds about 30.5 MB uncompressed to the Built-in
   variant; its ZIP is about 11.2 MB.
 - System clipboard support depends on the clipboard tool available on Android.
@@ -329,6 +528,46 @@ Full notices are in `system/etc/pyvim/runtime/NOTICE.txt`,
 - `PYTHONNOUSERSITE=1` prevents user site-packages from overriding the bundled
   dependencies.
 - The module does not modify Faa Magisk Python, FaaDL, or any ROM `vi`/`vim`.
+
+## Known limitations
+
+- Single window/buffer view; no splits, tabs, or file tree.
+- No plugin system, mappings, abbreviations, or macros.
+- Config files are simple Ex-command lists; they are never auto-loaded and
+  there is no per-project config discovery.
+- `:!` shell commands remain disabled. Substitute is literal (no regex or
+  escaped delimiters). No `:e!` reload command; reopen the file to reload.
+- External modification detection runs at load/save time (no filesystem
+  watcher) and is conservative: even an mtime-only change cancels `:w` until
+  `:w!`. A tiny TOCTOU window remains between the final check and `os.replace`;
+  PyVim does not use advisory file locking.
+- Loading uses one descriptor with before/after identity checks, which detects
+  mutation, truncation, and replacement on POSIX and in-place writes on
+  Windows. On Windows, replacing a path while it is open can fail with
+  `PermissionError` in the external mutator instead of being observed by
+  PyVim; this cannot corrupt the buffer or fingerprint.
+- Atomic save preserves permissions but not ownership, ACLs, xattrs, or
+  hard-link identity (the replaced inode is new). On Windows POSIX permission
+  and umask checks do not apply.
+- A decode/binary/size failure for any CLI file aborts startup with exit 1
+  rather than skipping that file; interactive `:e FILE` failures leave the
+  current buffers open and show the error in the message line.
+- `--encoding` is a single setting for the whole invocation; per-buffer
+  encoding changes are not supported in the UI.
+- Undo history stores full text snapshots and is bounded by level/character
+  limits; very large edits can evict older history earlier than expected.
+- Binary detection is heuristic (NUL/control bytes + strict decoding): a
+  binary file that happens to be valid UTF-8 with only printable characters
+  could still be opened, and text containing raw ANSI escape characters is
+  rejected as binary. The large-file warning is advisory; the hard limit is
+  enforced at open/load time.
+- EOL reconciliation is bounded in practice (linear for repeated/blank lines,
+  patience-style recursion elsewhere) but still uses full per-buffer line
+  lists and text snapshots in memory, as does undo history.
+- Saving to a nested path creates missing parent directories automatically,
+  unlike Vim's default refusal.
+- Syntax highlighting depends on Pygments lexers; clipboard integration needs
+  optional `pyperclip`.
 
 ## Troubleshooting
 
@@ -341,4 +580,7 @@ Full notices are in `system/etc/pyvim/runtime/NOTICE.txt`,
 | `pyvim: not found` | Reboot after installing the module; check `ls -l /system/bin/pyvim`. |
 | Copy works but the system clipboard is empty | Normal on some devices; use `p`/`P` from the internal register. |
 | Editor opens but keys do not work | Use a real terminal/TTY (`adb shell`, terminal emulator, or a root shell). |
+| `cannot open '...': file is too large` | Raise `--max-file-size SIZE` or `:set maxfilesize=SIZE`. |
+| `cannot open '...': file changed or was replaced while being loaded` | File was modified by another process while loading; try opening it again. |
+| `WARNING: "..." changed on disk ... save cancelled` on `:w` | Reload, or force with `:w!` if you are sure. |
 | Device is x86_64 | Built-in is not supported (arm64 runtime); Single follows the external Python module. |

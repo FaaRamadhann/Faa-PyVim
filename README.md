@@ -2,12 +2,21 @@
 
 # Faa PyVim
 
-Modul Magisk / KernelSU / APatch untuk **PyVim v0.4.1**, editor teks berbasis mode
-yang berjalan di terminal dan ditulis dengan Python.
+Modul Magisk / KernelSU / APatch untuk **PyVim v0.5.1**, editor teks berbasis
+mode yang berjalan di terminal dan ditulis dengan Python.
 
 Python 3.14.7 (arm64) dan seluruh dependency dibundel pada varian **Built-in**.
 Varian **Single** tidak membawa Python dan memakai modul Python luar. Tidak ada
 `pip install` saat runtime di kedua varian.
+
+Rilis 0.5.1 berfokus pada keandalan dan performa: rekonsiliasi EOL yang cepat
+untuk file dengan ribuan baris berulang, simpan atomik tanpa mengubah umask
+proses, pembacaan file lewat satu deskriptor dengan batas ukuran dan cek
+identitas, siklus hidup aplikasi yang lebih bersih, serta `--cmd` headless tanpa
+peringatan non-TTY. Fitur 0.5.0 tetap dipertahankan: integritas file (encoding
+ketat, BOM UTF-8, EOL per baris, simpan atomik, proteksi perubahan eksternal,
+symlink), undo/redo yang menjaga posisi kursor, multi-buffer, proteksi
+file besar/binary, dan `--config`/`-u`.
 
 ## Varian
 
@@ -17,8 +26,8 @@ sebelumnya.
 
 | Varian | ZIP | Isi |
 | --- | --- | --- |
-| **Built-in** | `faapyvim_0.4.1_Built-in.zip` | Python 3.14.7 (arm64) + dependency dibundel. Tidak perlu modul Python. |
-| **Single** | `faapyvim_0.4.1_single.zip` | Tanpa Python. Butuh modul Python luar. |
+| **Built-in** | `faapyvim_0.5.1_Built-in.zip` | Python 3.14.7 (arm64) + dependency dibundel. Tidak perlu modul Python. |
+| **Single** | `faapyvim_0.5.1_single.zip` | Tanpa Python. Butuh modul Python luar. |
 
 Varian **Single** memakai `python3` dari salah satu modul berikut:
 
@@ -55,8 +64,9 @@ utuh.
 - **Operator Vim**: `d`, `y`, `c`, `>`, `<` dengan motion (`dw`, `d$`, `dd`,
   `yy`, `cc`, `dgg`, `>j`, `<<`, dan sejenisnya).
 - **Indentasi**: `>>`/`<<`, `>`/`<` di Visual, `Tab`/`Shift+Tab` di
-  Insert/Replace, `autoindent` saat `Enter`, serta opsi `tabstop`,
-  `shiftwidth`, dan `expandtab`.
+  Insert/Replace, `autoindent` saat `Enter` (default aktif; bisa dimatikan
+  dengan `--no-autoindent`/`-n-ai`/`-na` atau `:set noautoindent`), serta opsi
+  `tabstop`, `shiftwidth`, dan `expandtab`.
 - **Visual selection**: `v` (per karakter) dan `V` (per baris), lalu `y`
   untuk copy, `d`/`x` untuk cut, `c` untuk cut + masuk Insert, `p` untuk
   menempel, `o` untuk menukar ujung selection, serta `>`/`<`/`J`/`~`.
@@ -65,24 +75,37 @@ utuh.
   tidak tersedia, register internal tetap bekerja.
 - **Bracketed paste**: paste multiline tidak menyalin indentasi baris
   sebelumnya, `CRLF`/`CR` dinormalkan menjadi `LF`, dan indentasi otomatis
-  tidak menumpuk saat paste.
+  tidak menumpuk saat paste. Paste dalam jumlah besar menjadi satu langkah
+  undo.
 - **Replace mode**: `R` menimpa karakter di bawah kursor; `Backspace`
   mengembalikan karakter asli, dan `Delete`/`Tab`/paste bekerja.
-- **Undo/redo**: `u`, `Ctrl+Z`, `Ctrl+Y`, dengan dukungan count.
-- **Multi-buffer**: `:bn`, `:bp`, `:ls`, `:buffer N`, `Ctrl+N`, `Ctrl+P`.
+- **Undo/redo**: `u`, `Ctrl+Z`, `Ctrl+Y`, dengan dukungan count. Riwayat
+  independen per buffer, menyimpan posisi kursor sebelum/sesudah perubahan,
+  dan dibatasi `--undo-levels` / `--undo-max-chars`.
+- **Multi-buffer**: `:e FILE`, `:bn`, `:bp`, `:ls`/`:buffers`, `:buffer N`,
+  `:bd`/`:bd!`, `Ctrl+N`, `Ctrl+P`.
 - **Search**: `/` maju, `?` mundur, `*`/`#` kata di bawah kursor, `n`/`N`,
   serta `ignorecase`.
 - **Substitute**: `:s/old/new/` dan `:%s/old/new/g`, termasuk mode
   `ignorecase`.
 - **Opsi**: `:set number`, `:set wrap`, `:set tabstop=8`,
   `:set shiftwidth=4`, `:set expandtab`, `:set autoindent`,
-  `:set ignorecase`, `:set all`, dan pasangan `no...`-nya.
+  `:set ignorecase`, `:set all`, dan pasangan `no...`-nya, plus
+  `maxfilesize`, `undolevels`, `undomaxchars`.
 - **Lompat baris**: `:{nomor}`, `gg`, `G`, atau `{count}G`.
-- **Simpan selalu LF**: `CRLF`/`CR` dinormalkan saat menulis file, dan file
-  non-kosong selalu diakhiri satu newline.
-- **CLI**: `--clean`, `--cmd`, `--no-autoindent` (alias `-n-ai`, `-na`), serta
-  opsi kompatibilitas `--noplugin`, `--config PATH`, dan `-u FILE` (pemuatan
-  konfigurasi belum diimplementasikan).
+- **Integritas file**: decoding ketat, BOM UTF-8 dipertahankan, EOL campuran
+  (LF/CRLF/CR) dan status final newline dipertahankan, simpan atomik, proteksi
+  perubahan eksternal, dukungan symlink, file kosong/`\n`/baris kosong akhir
+  round-trip byte-per-byte.
+- **Proteksi file besar/binary**: batas `--max-file-size` (default 10 MiB),
+  pembacaan satu deskriptor dengan batas ukuran yang ditegakkan saat membaca
+  dan cek identitas sebelum/sesudah baca, peringatan file besar, dan penolakan
+  file binary.
+- **CLI**: `--clean`, `--cmd`, `--no-autoindent` (`-n-ai`, `-na`),
+  `--encoding`, `--max-file-size`, `--undo-levels`, `--undo-max-chars`,
+  `--config PATH`/`-u FILE`, `--noplugin` (no-op), `--help`, `--version`.
+  Jika `--cmd`/config meminta keluar sebelum UI, PyVim berjalan headless tanpa
+  inisialisasi terminal dan tanpa peringatan non-TTY.
 
 ## Runtime Python (varian Built-in)
 
@@ -127,13 +150,13 @@ kode `127` dan mencetak:
 
 ## Instalasi
 
-1. Pilih ZIP: `faapyvim_0.4.1_Built-in.zip` atau
-   `faapyvim_0.4.1_single.zip`.
+1. Pilih ZIP: `faapyvim_0.5.1_Built-in.zip` atau
+   `faapyvim_0.5.1_single.zip`.
 2. Pasang lewat aplikasi Magisk / KernelSU / APatch.
 3. Reboot agar mount `/system/bin` dan `/system/lib64` aktif.
 4. Khusus varian Single, pastikan salah satu modul Python (`faapython` atau
    `faapythn`) sudah terpasang dan **hanya satu** yang aktif.
-5. Jalankan `pyvim --version`.
+5. Jalankan `pyvim --version` untuk memastikan versi `0.5.1`.
 
 Installer memeriksa varian secara otomatis: Built-in menguji runtime dan
 dependency yang dibundel, sedangkan Single mencari modul Python, memberi
@@ -151,8 +174,8 @@ python zip.py
 Output (dua varian sekaligus):
 
 ```text
-build/faapyvim_0.4.1_Built-in.zip
-build/faapyvim_0.4.1_single.zip
+build/faapyvim_0.5.1_Built-in.zip
+build/faapyvim_0.5.1_single.zip
 ```
 
 ZIP berisi `module.prop` di root (bukan di dalam folder bersarang), dan file
@@ -173,6 +196,7 @@ python zip.py --variant single -o test.zip
 - semua file wajib tersedia (runtime hanya untuk Built-in);
 - interpreter yang dibundel adalah ELF AArch64 (`e_machine=183`);
 - versi dependency vendor cocok dengan `requirements-vendor.txt`;
+- versi `module.prop` cocok dengan `VERSION` di `system/etc/pyvim/pyvim.py`;
 - tidak ada `__pycache__` yang ikut;
 - tidak ada interpreter `python*` telanjang di `/system/bin`;
 - library hanya berada di bawah `system/lib64/faapyvim/`;
@@ -210,6 +234,8 @@ pyvim main.py         # buka file
 pyvim a.py b.txt      # beberapa buffer
 pyvim --no-autoindent main.py     # mulai tanpa auto-indent
 pyvim --cmd 'set number' main.py  # command sebelum UI
+pyvim input.txt --cmd '%s/old/new/g' --cmd w --cmd q   # headless
+pyvim --config startup.exrc main.py
 pynvim main.py        # alias
 pyvi main.py          # alias
 pyvim --help
@@ -276,13 +302,16 @@ pyvim --version
 
 | Command | Fungsi |
 | --- | --- |
-| `:w`, `:w file` | Simpan |
+| `:w`, `:w file`, `:w! [file]` | Simpan (opsional paksa / ke file lain) |
 | `:q`, `:q!` | Keluar / keluar paksa |
+| `:qall`, `:qa`, `:qall!`, `:quitall` | Keluar dari semua buffer (cek perubahan) |
 | `:wq` | Simpan lalu keluar |
 | `:x` | Simpan bila ada perubahan, lalu keluar |
-| `:e file` | Buka file |
+| `:wall`, `:wa`, `:wall!` | Simpan semua buffer yang berubah |
+| `:e file` | Buka file / pindah ke buffer yang sudah ada |
 | `:bn`, `:bp` | Buffer berikutnya/sebelumnya |
-| `:ls`, `:buffer N` | Daftar/pilih buffer |
+| `:ls`, `:buffers`, `:buffer N` | Daftar/pilih buffer |
+| `:bd`, `:bd! [N]` | Hapus buffer (ditolak bila berubah tanpa `!`) |
 | `:set number`, `:set nonumber` | Tampilkan/sembunyikan nomor baris |
 | `:set wrap`, `:set nowrap` | Aktifkan/nonaktifkan wrap |
 | `:set tabstop=8` | Lebar tab |
@@ -290,18 +319,186 @@ pyvim --version
 | `:set expandtab`, `:set noexpandtab` | Tab menjadi spasi / tab asli |
 | `:set autoindent`, `:set noautoindent` | Auto-indent saat Enter |
 | `:set ignorecase`, `:set noignorecase` | Pencarian tidak peka huruf besar/kecil |
+| `:set maxfilesize=SIZE` | Batas ukuran file (0 = tanpa batas) |
+| `:set undolevels=N`, `:set undomaxchars=N` | Batas undo per buffer |
 | `:set all` | Tampilkan semua opsi |
-| `:s/old/new/`, `:%s/old/new/g` | Substitute |
+| `:s/old/new/`, `:%s/old/new/g` | Substitute (literal, bukan regex) |
 | `:{nomor}` | Lompat ke baris |
 | `:help` | Bantuan singkat |
 
-## Line ending
+## Opsi command line
 
-Saat menyimpan, PyVim menormalkan `CRLF` dan `CR` menjadi `LF`, lalu menulis
-byte UTF-8 mentah tanpa konversi newline dari OS. File non-kosong selalu
-diakhiri satu newline, sedangkan file yang isinya hanya satu baris kosong
-(`"\n"`) tetap dipertahankan.
+| Opsi | Fungsi |
+| --- | --- |
+| `FILE ...` | Buka satu atau lebih file sebagai buffer (duplikat tidak dibuka dua kali) |
+| `-v`, `--version` | Cetak `pyvim 0.5.1` lalu keluar |
+| `--clean` | Mulai dengan pengaturan default; abaikan `--config`/`-u` |
+| `--no-autoindent`, `-n-ai`, `-na` | Mulai dengan auto-indent mati |
+| `--encoding ENCODING` | Encoding buka/simpan (default `utf-8`, BOM UTF-8 dipertahankan) |
+| `--max-file-size SIZE` | Tolak file lebih besar dari SIZE byte (default 10 MiB; `K`/`M`/`G`; `0` = tanpa batas) |
+| `--undo-levels N` | Maksimum langkah undo per buffer (default 500; `0` = mati) |
+| `--undo-max-chars N` | Anggaran memori undo per buffer dalam karakter (default 50.000.000) |
+| `--config PATH`, `-u FILE` | Muat file perintah Ex saat startup (UTF-8, satu command per baris, `"` komentar, `:` opsional); gagal dengan nomor baris dan exit 1 |
+| `--cmd COMMAND` | Jalankan command Ex sebelum UI (bisa diulang) |
+| `--noplugin` | Diterima untuk kompatibilitas; tidak ada sistem plugin |
 
+Argumen tidak valid, encoding tidak dikenal, atau ukuran salah keluar dengan
+kode 2. Error startup file/config mencetak `PyVim: ...` ke stderr dan keluar
+dengan kode 1 sebelum UI.
+
+## Integritas file
+
+### Encoding
+
+- File didekode secara **ketat**. Byte tidak valid tidak diganti `U+FFFD` dan
+  data binary tidak pernah diam-diam dibuka sebagai teks.
+- Encoding default UTF-8. BOM UTF-8 dideteksi otomatis dan dipertahankan saat
+  simpan (`utf-8-sig`). Encoding lain (termasuk UTF-16 tanpa BOM atau code page
+  lama) harus dipilih eksplisit dengan `--encoding ENCODING`; PyVim tidak
+  menebak.
+- Jika decoding gagal, file tidak ditambahkan sebagai buffer yang bisa ditulis.
+  PyVim menampilkan error berisi offset byte dan encoding serta cara membuka
+  ulang, mis. `pyvim --encoding latin-1 'file.txt'`. Buffer yang sudah ada tidak
+  tersentuh bila `:e FILE` gagal.
+- Saat menyimpan, buffer memakai encoding-nya sendiri (file BOM UTF-8 tetap
+  BOM; latin-1 tetap latin-1). Encoding tidak pernah diubah diam-diam. Jika
+  teks tidak bisa di-encode, simpan gagal dan file di disk dibiarkan utuh.
+
+### Line ending dan final newline
+
+- LF, CRLF, CR, dan line ending campuran dipertahankan. Secara internal buffer
+  memakai `\n`; terminator di disk disimpan sebagai metadata per baris.
+- **Baris yang tidak berubah mempertahankan terminator aslinya**, termasuk pada
+  file EOL campuran dan saat baris dipindah atau diduplikasi. Baris yang
+  sebelumnya tidak punya terminator (karena baris terakhir) mendapat terminator
+  baris sebelumnya (atau EOL dominan file) bila tidak lagi menjadi baris
+  terakhir.
+- **Baris baru atau berubah** mendapat terminator baris sebelumnya di buffer
+  saat ini; baris pertama memakai EOL dominan file (EOL pertama yang muncul
+  menang saat seri; default `\n`).
+- **Keberadaan final newline** dipertahankan. Baris terakhir yang berubah tetap
+  mempertahankan status final newline file. Jika baris ditambahkan setelah baris
+  terakhir asli, baris terakhir baru memakai terminator baris sebelumnya (atau
+  EOL dominan).
+- File yang sudah ada round-trip byte-per-byte bila tidak diubah. Buffer baru
+  tanpa nama menulis teks non-kosong dengan `\n` akhir; buffer kosong menulis
+  file kosong.
+- File kosong, file hanya-newline (`\n`), dan baris kosong di akhir (`a\n\n`)
+  round-trip persis.
+- **Algoritma rekonsiliasi (0.5.1)**: pencocokan bergaya patience-diff: prefix/
+  suffix yang sama, lalu anchor baris unik lewat longest increasing subsequence,
+  rekursif memecah celah, dengan fallback greedy linear berkedalaman terbatas
+  untuk area tanpa anchor unik (mis. ribuan baris identik/kosong). Menggantikan
+  `difflib.SequenceMatcher` yang kuadratik pada input berulang. Baris tidak
+  berubah mempertahankan terminator persis; baris duplikat/dipindah mengikuti
+  kebijakan deterministik (anchor unik berurutan dulu, lalu kemunculan greedy
+  berurutan, lalu kemunculan baseline pertama yang belum terpakai untuk teks
+  yang sama).
+
+### Simpan atomik
+
+`:w [FILE]` / `:w! [FILE]` menulis secara atomik:
+
+1. File sementara (`.NAME.<random>.tmp`) dibuat di direktori target dengan
+   `os.open(..., O_WRONLY | O_CREAT | O_EXCL, 0o666)` (plus flag platform
+   seperti `O_BINARY`/`O_CLOEXEC`/`O_NOFOLLOW` bila tersedia). `O_EXCL` tidak
+   pernah menimpa file yang sudah ada; mode `0o666` membuat OS menerapkan umask
+   aktif secara alami. Umask proses global tidak pernah dibaca atau diubah.
+2. Semua byte hasil encoding ditulis, di-flush, dan di-`fsync()`.
+3. Permission file lama disalin ke file sementara sebelum replace; file baru
+   memakai mode yang diberikan kernel dari `0o666` di bawah umask aktif
+   (Windows tidak punya bit permission POSIX/umask).
+4. Sebelum replace, cek perubahan eksternal dijalankan ulang (lihat di bawah).
+5. `os.replace()` menukar file sementara ke posisi target; di POSIX direktori
+   induk juga di-`fsync()` best-effort. Di Windows replace memakai semantik
+   atomic file replace platform.
+
+Jika terjadi kegagalan (permission, disk penuh, direktori hilang/bukan
+direktori, `fsync` gagal, `os.replace` gagal, perubahan eksternal), file
+sementara dihapus, target asli tidak berubah, dan buffer tetap ditandai
+berubah. Menyimpan ke path bersarang membuat direktori induk yang belum ada
+(perbedaan yang didokumentasikan dari Vim).
+
+**Symlink:** menyimpan lewat symlink me-resolve symlink dan mengganti file
+target asli di direktorinya sendiri, sehingga symlink tetap ada dan tetap
+menunjuk ke target yang sudah diperbarui.
+
+### Deteksi perubahan eksternal
+
+Setiap file yang dimuat/disimpan diberi fingerprint: ukuran, `mtime_ns`,
+inode/device (bila tersedia), dan hash konten SHA-256. Sebelum `:w` menulis
+file sementara dan lagi tepat sebelum `os.replace`, PyVim memeriksa target:
+
+- Konten/ukuran/mtime/metadata berubah → simpan dibatalkan dengan peringatan
+  yang menyebut nama file; file di disk tidak disentuh dan buffer tetap
+  berubah.
+- File dihapus, di-rename, atau diganti → simpan dibatalkan.
+- Buffer untuk path yang belum ada menemukan file dibuat di disk → simpan
+  dibatalkan.
+
+`:w!` memaksa tulis dan melewati cek. `:wq`, `:x`, `:wall`, `:qall` tidak
+pernah memaksa: `:wq` tidak keluar bila tulis dibatalkan, dan `:wall!`/`:bd!`/
+`:qall!` harus memakai `!` eksplisit. `:wall` melaporkan kegagalan per buffer
+dan melanjutkan.
+
+## Undo dan redo
+
+- Riwayat independen per buffer dan menyimpan teks buffer plus posisi kursor
+  sebelum dan sesudah tiap perubahan. `u`/`Ctrl+Z` mengembalikan posisi kursor
+  sebelum perubahan; `Ctrl+Y` (redo) mengembalikan posisi kursor setelah
+  perubahan.
+- Satu sesi Insert atau Replace adalah satu langkah undo (Enter, Tab,
+  auto-indent, dan paste bracketed/mentah dalam sesi itu digabung). Visual-
+  change dan operator baris masing-masing satu langkah. Paste besar satu
+  langkah undo.
+- Perubahan baru setelah undo menghapus cabang redo. Undo/redo keluar dari
+  Visual mode dan membersihkan selection.
+- Batas dapat diatur dengan `--undo-levels`/`--undo-max-chars` atau
+  `:set undolevels=N`/`:set undomaxchars=N`; entri tertua dibuang lebih dulu
+  bila batas terlampaui.
+- Riwayat berbasis snapshot (teks penuh per langkah), dipilih daripada mesin
+  delta karena lebih sederhana dan aman untuk semua operasi; anggaran memori
+  membatasinya.
+
+## File besar dan keamanan binary
+
+- File lebih besar dari `--max-file-size` (default 10 MiB) ditolak sebelum
+  dimuat ke buffer yang bisa ditulis; batas dapat diubah per run atau
+  interaktif dengan `:set maxfilesize=SIZE`.
+- **Snapshot satu deskriptor (0.5.1):** setiap file dibuka sekali, metadata
+  diambil dengan `fstat` pada deskriptor itu, dan byte dibaca lewat deskriptor
+  yang sama. Saat batas aktif, paling banyak `maxfilesize + 1` byte diminta;
+  terdeteksinya byte ekstra langsung menolak file. Setelah membaca, `fstat` dan
+  path dicek lagi sehingga mutasi in-place, pemotongan, atau penggantian saat
+  pemuatan ditolak alih-alih menghasilkan buffer/fingerprint campuran.
+  Fingerprint dihitung dari metadata stat dan byte yang benar-benar dibaca;
+  `--max-file-size 0`/`:set maxfilesize=0` berarti tanpa batas.
+- File pada atau di atas setengah batas (atau 1.000.000 byte saat tanpa batas)
+  tetap dibuka tetapi menampilkan pesan "Warning: large file"; simpan tetap
+  berintegritas penuh.
+- File berisi byte NUL (untuk encoding selain UTF-16/32) atau karakter kontrol
+  C0/DEL terlarang setelah decoding ditolak sebagai binary dan tidak dibuka
+  sebagai teks sumber. Binary UTF-8 tidak valid ditolak oleh decoding ketat.
+  File yang ditolak tidak pernah diubah.
+
+## Konfigurasi dan mode headless
+
+- PyVim tidak pernah memuat config secara otomatis.
+- `--config PATH` / `-u FILE` memuat file perintah Ex: UTF-8, satu command per
+  baris, baris kosong diabaikan, `"` di awal karakter non-spasi memulai
+  komentar, `:` di awal opsional. Command Ex valid (`set`, `:w`, dst.)
+  dijalankan berurutan saat startup; command buruk membatalkan startup dengan
+  `config PATH line N (...)` dan exit 1.
+- `--clean` mengabaikan `--config`/`-u` (walaupun file tidak ada).
+- `--cmd COMMAND` menjalankan command Ex tambahan setelah config dan sebelum UI.
+- **Startup headless (0.5.1):** jika command/config startup meminta keluar
+  sebelum UI diperlukan (misalnya
+  `pyvim input.txt --cmd '%s/old/new/g' --cmd w --cmd q`), PyVim tidak
+  membangun aplikasi prompt_toolkit interaktif, sehingga tidak ada peringatan
+  non-TTY atau inisialisasi terminal. Sesi interaktif tetap membuat UI lengkap
+  dan melaporkan error terminal/runtime yang wajar.
+- Tidak ada sistem plugin; `--noplugin` diterima untuk kompatibilitas dan
+  didokumentasikan sebagai no-op.
 
 ## Lisensi
 
@@ -325,9 +522,14 @@ Notice lengkap ada di `system/etc/pyvim/runtime/NOTICE.txt`,
 
 ## Catatan
 
-- Sudah divalidasi secara statis dan dengan Python host 3.15.2; eksekusi di
-  perangkat belum bisa dilakukan karena tidak ada perangkat Android yang
-  terhubung lewat adb.
+- Sudah divalidasi secara statis dan dengan Python host 3.15.2 (178/178 tes
+  lolos, termasuk benchmark EOL 10.000 baris, tes umask/atomic-save, race
+  file besar, siklus hidup aplikasi, dan subprocess `--cmd` headless);
+  eksekusi di perangkat belum bisa dilakukan karena tidak ada perangkat Android
+  yang terhubung lewat adb.
+- Asersi mode-bit POSIX (umask 077/022) dijaga `os.name == "posix"` dan belum
+  dieksekusi di host Windows; di Windows tes tetap memverifikasi byte, file
+  dibuat, dan `os.umask` tidak pernah dipanggil.
 - Runtime menambah sekitar 30,5 MB (uncompressed) ke varian Built-in; ZIP
   sekitar 11,2 MB.
 - Clipboard sistem bergantung pada tool clipboard yang tersedia di Android.
@@ -340,6 +542,45 @@ Notice lengkap ada di `system/etc/pyvim/runtime/NOTICE.txt`,
 - Modul ini tidak mengubah Faa Magisk Python, FaaDL, atau binary `vi`/`vim`
   bawaan ROM.
 
+## Batasan yang diketahui
+
+- Satu jendela/tampilan buffer; tidak ada split, tab, atau file tree.
+- Tidak ada sistem plugin, mapping, abbreviation, atau macro.
+- Config hanyalah daftar command Ex; tidak pernah auto-load dan tidak ada
+  pencarian config per project.
+- `:!` (shell command) tetap nonaktif. Substitute bersifat literal (tanpa regex
+  atau delimiter escape). Tidak ada `:e!`; buka ulang file untuk reload.
+- Deteksi perubahan eksternal berjalan saat load/simpan (tanpa filesystem
+  watcher) dan konservatif: perubahan mtime saja membatalkan `:w` sampai
+  `:w!`. Masih ada jendela TOCTOU kecil antara cek akhir dan `os.replace`;
+  PyVim tidak memakai advisory file locking.
+- Pemuatan memakai satu deskriptor dengan cek identitas sebelum/sesudah, yang
+  mendeteksi mutasi, pemotongan, dan penggantian di POSIX serta tulisan
+  in-place di Windows. Di Windows, mengganti path saat file sedang dibuka bisa
+  gagal dengan `PermissionError` di pihak eksternal alih-alih teramati PyVim;
+  ini tidak bisa merusak buffer/fingerprint.
+- Simpan atomik mempertahankan permission tetapi bukan ownership, ACL, xattr,
+  atau identitas hard-link (inode pengganti baru). Di Windows cek permission
+  POSIX/umask tidak berlaku.
+- Kegagalan decode/binary/ukuran untuk file CLI mana pun membatalkan startup
+  dengan exit 1 alih-alih melewati file itu; kegagalan `:e FILE` interaktif
+  membiarkan buffer saat ini tetap terbuka dan menampilkan error di baris pesan.
+- `--encoding` satu pengaturan untuk seluruh invokasi; perubahan encoding per
+  buffer tidak didukung di UI.
+- Riwayat undo menyimpan snapshot teks penuh dan dibatasi level/karakter;
+  edit sangat besar bisa mengeluarkan riwayat lama lebih cepat dari perkiraan.
+- Deteksi binary heuristik (NUL/kontrol + decoding ketat): binary yang kebetulan
+  UTF-8 valid dengan karakter printable bisa tetap terbuka, dan teks berisi
+  escape ANSI mentah ditolak sebagai binary. Peringatan file besar bersifat
+  advisory; batas keras ditegakkan saat buka/muat.
+- Rekonsiliasi EOL terbatas dalam praktik (linear untuk baris berulang/kosong,
+  rekursif gaya patience di tempat lain) tetapi tetap memakai daftar baris dan
+  snapshot teks penuh di memori, begitu pula riwayat undo.
+- Menyimpan ke path bersarang membuat direktori induk yang hilang otomatis,
+  berbeda dari default Vim yang menolak.
+- Syntax highlighting bergantung pada lexer Pygments; integrasi clipboard butuh
+  `pyperclip` opsional.
+
 ## Troubleshooting
 
 | Gejala | Solusi |
@@ -351,4 +592,7 @@ Notice lengkap ada di `system/etc/pyvim/runtime/NOTICE.txt`,
 | `pyvim: not found` | Reboot setelah memasang modul; cek `ls -l /system/bin/pyvim`. |
 | Copy berhasil tapi clipboard sistem kosong | Normal di sebagian perangkat; gunakan `p`/`P` dari register internal. |
 | Editor terbuka tapi tombol tidak berfungsi | Pakai terminal/TTY sungguhan (`adb shell`, terminal emulator, atau root shell). |
+| `cannot open '...': file is too large` | Naikkan `--max-file-size SIZE` atau `:set maxfilesize=SIZE`. |
+| `cannot open '...': file changed or was replaced while being loaded` | File diubah proses lain saat dibuka; coba buka lagi. |
+| `WARNING: file changed on disk` saat `:w` | Muat ulang atau paksa dengan `:w!` bila yakin. |
 | Perangkat x86_64 | Varian Built-in belum didukung (runtime arm64); varian Single mengikuti modul Python luar. |
