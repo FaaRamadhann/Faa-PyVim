@@ -51,14 +51,20 @@ DESCRIPTIONS = {
         "PyVim {version} varian Built-in: editor teks berbasis mode terminal. "
         "Python 3.14.7 arm64 + dependency dibundel; tidak perlu modul Python. "
         "Integritas file: EOL campuran dipertahankan, encoding ketat, simpan "
-        "atomik, proteksi perubahan eksternal."
+        "atomik, proteksi perubahan eksternal. Search Studio (:sr/:search-ui) "
+        "untuk cari & ganti multiline literal, highlight match, dan Replace "
+        "Current/All satu langkah undo. Konfigurasi startup dengan diagnostik "
+        "terstruktur dan validasi opsi atomik."
     ),
     "single": (
         "PyVim {version} varian Single: editor teks berbasis mode terminal. "
         "Tanpa Python bundled; butuh Faa Magisk Python ATAU Faa Python3 "
         "(pasang salah satu saja). Integritas file: EOL campuran "
         "dipertahankan, encoding ketat, simpan atomik, proteksi perubahan "
-        "eksternal."
+        "eksternal. Search Studio (:sr/:search-ui) untuk cari & ganti "
+        "multiline literal, highlight match, dan Replace Current/All satu "
+        "langkah undo. Konfigurasi startup dengan diagnostik terstruktur dan "
+        "validasi opsi atomik."
     ),
 }
 

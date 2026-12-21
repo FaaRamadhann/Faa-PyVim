@@ -23,7 +23,7 @@ import re
 import secrets
 import stat
 import sys
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,10 +38,17 @@ try:
     from prompt_toolkit.key_binding import KeyBindings, KeyPress
     from prompt_toolkit.keys import Keys
     from prompt_toolkit.layout import Layout
-    from prompt_toolkit.layout.containers import HSplit, Window
+    from prompt_toolkit.layout.containers import ConditionalContainer, HSplit, Window
     from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
+    from prompt_toolkit.layout.dimension import Dimension
     from prompt_toolkit.layout.margins import Margin, NumberedMargin
-    from prompt_toolkit.layout.processors import TabsProcessor
+    from prompt_toolkit.layout.processors import (
+        Processor,
+        TabsProcessor,
+        Transformation,
+        TransformationInput,
+        explode_text_fragments,
+    )
     from prompt_toolkit.lexers import PygmentsLexer
     from prompt_toolkit.selection import SelectionState, SelectionType
     from prompt_toolkit.styles import Style
@@ -56,7 +63,7 @@ except ImportError:
 
 
 APP_NAME = "PyVim"
-VERSION = "0.5.1"
+VERSION = "0.5.3"
 
 # A terminal that does not support bracketed paste delivers pasted text as a
 # burst of ordinary key presses. Grouping a burst this large into one paste is
@@ -69,6 +76,29 @@ PASTE_BURST_MIN_KEYS = 8
 # reads can be joined before keys are dispatched. Typing is much slower than
 # this, so normal key presses still run as commands.
 PASTE_BURST_SETTLE = 0.03
+
+# Terminal escape sequences that prompt_toolkit 3.0.x either maps ambiguously
+# (Shift+F3 shares a prefix with cursor-position responses) or does not parse
+# at all (modifyOtherKeys/CSI-u letter keys). They are normalised into key
+# presses before paste-burst coalescing so Search Studio can bind them.
+_CTRL_SHIFT_R_SEQUENCES = (
+    "\x1b[27;6;114~",
+    "\x1b[114;6u",
+    "\x1b[82;6u",
+)
+_SHIFT_F3_SEQUENCES = ("\x1b[1;2R",)
+_CTRL_ENTER_SEQUENCES = (
+    "\x1b[27;5;13~",
+    "\x1b[27;6;13~",
+    "\x1b[27;2;13~",
+    "\x1b[13;5u",
+    "\x1b[13;6u",
+)
+_SPECIAL_KEY_SEQUENCES = (
+    _CTRL_SHIFT_R_SEQUENCES
+    + _SHIFT_F3_SEQUENCES
+    + _CTRL_ENTER_SEQUENCES
+)
 
 DEFAULT_ENCODING = "utf-8"
 DEFAULT_MAX_FILE_SIZE = 10 * 1024 * 1024
@@ -86,6 +116,85 @@ class ExternalChangeError(Exception):
     """Raised when a file changed on disk after this buffer loaded/saved it."""
 
 
+class NegativeSizeError(ValueError):
+    """Raised by parse_size() when a byte count is negative."""
+
+
+class OptionError(Exception):
+    """Base class for invalid ``:set`` option commands."""
+
+    kind = "option"
+
+
+class UnknownOptionError(OptionError):
+    """Raised when ``:set`` names an option that does not exist."""
+
+    kind = "unknown-option"
+
+
+class InvalidOptionValueError(OptionError):
+    """Raised when an option value cannot be parsed or is not allowed."""
+
+    kind = "invalid-value"
+
+
+class OptionRangeError(OptionError):
+    """Raised when a numeric option is outside its valid range."""
+
+    kind = "range"
+
+
+class ConfigError(FileLoadError):
+    """Startup configuration error with path, line, command and reason."""
+
+    def __init__(self, path: str, line: int, command: str, reason: str):
+        self.path = path
+        self.line = line
+        self.command = command
+        self.reason = reason
+        super().__init__(
+            f'config "{path}" line {line} ({command}): {reason}'
+        )
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    """Structured outcome of executing an Ex command.
+
+    ``ok`` is False only for real failures. Nonfatal warnings have ``ok``
+    True and ``warning`` True. ``kind`` classifies the outcome for callers
+    such as the startup configuration runner (``ok``, ``warning``,
+    ``unknown-option``, ``invalid-value``, ``range``, ``usage``,
+    ``unknown-command``, ``runtime``).
+    """
+
+    ok: bool
+    message: str = ""
+    warning: bool = False
+    kind: str = "ok"
+
+    @classmethod
+    def success(cls, message: str = "") -> "CommandResult":
+        return cls(True, message, False, "ok")
+
+    @classmethod
+    def warn(cls, message: str) -> "CommandResult":
+        return cls(True, message, True, "warning")
+
+    @classmethod
+    def failure(cls, message: str, kind: str = "runtime") -> "CommandResult":
+        return cls(False, message, False, kind)
+
+
+@dataclass(frozen=True)
+class _OptionSpec:
+    """A validated ``:set`` token waiting to be applied."""
+
+    kind: str  # "all", "query" or "set"
+    name: str
+    value: object = None
+
+
 def parse_size(value: str) -> int:
     """Parse a byte count such as ``1048576`` or ``10M`` (K/M/G suffix)."""
     text = value.strip().upper()
@@ -97,7 +206,7 @@ def parse_size(value: str) -> int:
     except ValueError as exc:
         raise ValueError(f"invalid size: {value!r}") from exc
     if parsed < 0:
-        raise ValueError(f"size must not be negative: {value!r}")
+        raise NegativeSizeError(f"size must not be negative: {value!r}")
     return parsed * (multiplier or 1)
 
 
@@ -111,14 +220,22 @@ class HistoryEntry:
     after_cursor: int
 
 
-@dataclass
+@dataclass(frozen=True)
 class FileFingerprint:
-    """Identity of a file on disk, used for external modification checks."""
+    """Identity of a file on disk, used for external modification checks.
+
+    Includes content hash plus identity and metadata (size, mtime, inode,
+    device, permission bits, owner/group when available) so content,
+    replacement and metadata-only changes are detected.
+    """
 
     size: int
     mtime_ns: int
     inode: int
     device: int
+    mode: int
+    uid: int
+    gid: int
     sha256: str
 
 
@@ -555,15 +672,26 @@ def resolve_symlink_target(path: Path) -> Path:
     return expanded
 
 
-def make_fingerprint_from_stat(
-    info: os.stat_result, raw: bytes
+def _fingerprint_from_stat_and_digest(
+    info: os.stat_result, sha256_hex: str
 ) -> FileFingerprint:
     return FileFingerprint(
         size=info.st_size,
         mtime_ns=getattr(info, "st_mtime_ns", int(info.st_mtime * 1_000_000_000)),
         inode=getattr(info, "st_ino", 0),
         device=getattr(info, "st_dev", 0),
-        sha256=hashlib.sha256(raw).hexdigest(),
+        mode=stat.S_IMODE(info.st_mode),
+        uid=getattr(info, "st_uid", 0),
+        gid=getattr(info, "st_gid", 0),
+        sha256=sha256_hex,
+    )
+
+
+def make_fingerprint_from_stat(
+    info: os.stat_result, raw: bytes
+) -> FileFingerprint:
+    return _fingerprint_from_stat_and_digest(
+        info, hashlib.sha256(raw).hexdigest()
     )
 
 
@@ -588,12 +716,35 @@ def _too_large_error(
     )
 
 
-def _file_metadata_key(info: os.stat_result) -> tuple[int, int, int, int]:
+def _file_metadata_key(info: os.stat_result) -> tuple[int, ...]:
+    """Identity/metadata tuple comparable between fstat() and stat(path).
+
+    Includes permission bits and owner/group (when the platform exposes
+    them) so content, replacement and metadata-only changes are detected.
+    ctime is deliberately not included here: on Windows, path stat() and
+    fstat() were observed to report slightly different ctime values for the
+    same unchanged file, which would cause false "changed while loading"
+    errors.
+    """
     return (
         getattr(info, "st_dev", 0),
         getattr(info, "st_ino", 0),
         info.st_size,
         getattr(info, "st_mtime_ns", int(info.st_mtime * 1_000_000_000)),
+        stat.S_IMODE(info.st_mode),
+        getattr(info, "st_uid", 0),
+        getattr(info, "st_gid", 0),
+    )
+
+
+def _descriptor_metadata_key(info: os.stat_result) -> tuple[int, ...]:
+    """Metadata key for comparisons between fstat() calls on one fd.
+
+    Adds ctime, which changes on any content or metadata update, to catch
+    in-place mutation between two fstat() calls on the same descriptor.
+    """
+    return _file_metadata_key(info) + (
+        getattr(info, "st_ctime_ns", int(info.st_ctime * 1_000_000_000)),
     )
 
 
@@ -661,7 +812,8 @@ def read_file_snapshot(
 
         info_after = os.fstat(fd)
         if (
-            _file_metadata_key(info_before) != _file_metadata_key(info_after)
+            _descriptor_metadata_key(info_before)
+            != _descriptor_metadata_key(info_after)
             or info_after.st_size != len(raw)
         ):
             raise _changed_while_loading_error(path)
@@ -679,24 +831,58 @@ def read_file_snapshot(
 
 
 def file_fingerprint(path: Path) -> Optional[FileFingerprint]:
+    """Return one consistent metadata+content snapshot of *path*.
+
+    The file is opened once and all metadata comes from fstat on that same
+    descriptor before and after hashing the bytes read from it; the path is
+    then re-checked with os.stat to detect replacement/retargeting. Any
+    inconsistency or OS error returns None, which callers already treat as
+    "file changed or unavailable" instead of trusting a torn snapshot.
+    Symlinks are followed, matching the existing symlink-aware file model.
+    """
+    flags = os.O_RDONLY
+    for optional_flag in ("O_BINARY", "O_CLOEXEC", "O_NONBLOCK"):
+        flag_value = getattr(os, optional_flag, 0)
+        if flag_value:
+            flags |= flag_value
     try:
-        info = path.stat()
+        fd = os.open(path, flags)
     except OSError:
         return None
-    digest = hashlib.sha256()
     try:
-        with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
+        info_before = os.fstat(fd)
+        if not stat.S_ISREG(info_before.st_mode):
+            return None
+        digest = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+            total += len(chunk)
+        info_after = os.fstat(fd)
     except OSError:
         return None
-    return FileFingerprint(
-        size=info.st_size,
-        mtime_ns=getattr(info, "st_mtime_ns", int(info.st_mtime * 1_000_000_000)),
-        inode=getattr(info, "st_ino", 0),
-        device=getattr(info, "st_dev", 0),
-        sha256=digest.hexdigest(),
-    )
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    if (
+        _descriptor_metadata_key(info_before)
+        != _descriptor_metadata_key(info_after)
+        or info_after.st_size != total
+    ):
+        return None
+    try:
+        path_info = os.stat(path)
+    except OSError:
+        return None
+    if _file_metadata_key(path_info) != _file_metadata_key(info_after):
+        return None
+    return _fingerprint_from_stat_and_digest(info_after, digest.hexdigest())
 
 
 def _create_exclusive_temp_file(parent: Path, target_name: str) -> tuple[int, Path]:
@@ -724,26 +910,72 @@ def _create_exclusive_temp_file(parent: Path, target_name: str) -> tuple[int, Pa
     )
 
 
+def _preserve_ownership_best_effort(
+    temp_path: Path, existing_info: Optional[os.stat_result]
+) -> None:
+    """Try to keep the original POSIX owner/group on a replacement file.
+
+    Changing ownership requires privileges; when the process is allowed to
+    write the directory but not to chown (EPERM/EACCES/ENOSYS/EOPNOTSUPP),
+    the save still proceeds under the current owner. Other unexpected errors
+    are propagated so they are not silently hidden. ACLs and extended
+    attributes are not portable in the standard library and are left alone
+    (documented limitation of temp-file + rename replacement).
+    """
+    if existing_info is None or os.name != "posix" or not hasattr(os, "chown"):
+        return
+    if hasattr(os, "geteuid") and hasattr(os, "getegid"):
+        if (
+            existing_info.st_uid == os.geteuid()
+            and existing_info.st_gid == os.getegid()
+        ):
+            return
+    try:
+        os.chown(temp_path, existing_info.st_uid, existing_info.st_gid)
+    except OSError as exc:
+        ignored = {
+            errno.EPERM,
+            errno.EACCES,
+            errno.ENOSYS,
+            errno.EINVAL,
+            errno.EROFS,
+            getattr(errno, "EOPNOTSUPP", errno.ENOSYS),
+        }
+        if exc.errno not in ignored:
+            raise
+
+
 def atomic_write_bytes(
     target: Path,
     data: bytes,
     *,
     verify: Optional[Callable[[], None]] = None,
-) -> None:
-    """Write *data* to *target* atomically, safe against symlinks and errors.
+) -> FileFingerprint:
+    """Write *data* to *target* atomically and return its fingerprint.
 
     A temporary file is created in the target's directory with O_EXCL and
     requested mode 0o666 (so the OS umask applies naturally to new files),
-    written, flushed, fsynced, given the target's existing permissions (if
-    any), and swapped in with ``os.replace``. ``verify`` is called right before
-    the replace (to re-check for external modification). On any failure the
-    temporary file is removed and the original target is left untouched.
+    written, flushed, fsynced, given the target's existing ownership (best
+    effort, POSIX only) and permissions (if any), and swapped in with
+    ``os.replace``. ``verify`` is called right before the replace to re-check
+    for external modification. On any failure the temporary file is removed
+    and the original target is left untouched; file descriptors are closed.
     Symlinks are resolved first so the symlink itself is preserved and its
     target is updated.
+
+    The returned fingerprint describes the file that was just written
+    (inode/mode/mtime of the temp file, content digest of *data*), avoiding
+    a race with another writer between the replace and re-fingerprinting.
+
+    Platform notes: on POSIX the parent directory is fsynced best effort so
+    the rename is durable. Windows has no portable directory fsync; NTFS
+    provides atomic replacement on the same volume, but durability after a
+    sudden power loss is not claimed. ACLs/xattrs are not preserved.
     """
     real_target = resolve_symlink_target(target)
     parent = real_target.parent
 
+    existing_info: Optional[os.stat_result]
     existing_mode: Optional[int]
     try:
         existing_info = real_target.stat()
@@ -765,8 +997,14 @@ def atomic_write_bytes(
             handle.flush()
             os.fsync(handle.fileno())
 
+        # chown before chmod: on POSIX chown can clear setuid/setgid bits.
+        _preserve_ownership_best_effort(temp_path, existing_info)
         if existing_mode is not None:
             os.chmod(temp_path, existing_mode)
+
+        fingerprint = make_fingerprint_from_stat(
+            os.stat(temp_path), data
+        )
 
         if verify is not None:
             # Re-check external modification as late as possible, after the
@@ -779,13 +1017,16 @@ def atomic_write_bytes(
         if os.name == "posix":
             # Best effort directory sync so the rename itself is durable.
             try:
-                dir_fd = os.open(str(parent), os.O_RDONLY)
+                dir_fd = os.open(
+                    str(parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                )
                 try:
                     os.fsync(dir_fd)
                 finally:
                     os.close(dir_fd)
             except OSError:
                 pass
+        return fingerprint
     finally:
         if fd is not None:
             try:
@@ -839,6 +1080,1002 @@ class FileBuffer:
         return self.text_area.text != self.saved_text
 
 
+@dataclass(frozen=True)
+class SearchMatch:
+    """A literal match in canonical buffer text.
+
+    Offsets are absolute character offsets in the buffer text; ``start`` is
+    inclusive and ``end`` is exclusive. Row/column positions are zero-based
+    canonical (LF-split) positions, with columns measured in characters.
+    """
+
+    start: int
+    end: int
+    start_row: int
+    start_col: int
+    end_row: int
+    end_col: int
+
+
+class SearchEngine:
+    """Literal, non-overlapping multiline search engine.
+
+    The engine is pure: it never mutates the editor or a buffer and returns
+    matches in deterministic ascending order. Adjacent matches are allowed
+    (``"a"`` matches twice in ``"aa"``) while overlapping matches are not
+    (``"aba"`` finds only the first occurrence in ``"ababa"``). An empty
+    pattern never matches, which also guarantees forward progress.
+    """
+
+    def __init__(self, ignorecase: bool = False) -> None:
+        self.ignorecase = bool(ignorecase)
+
+    @staticmethod
+    def line_starts(text: str) -> list[int]:
+        starts = [0]
+        position = 0
+        while True:
+            index = text.find("\n", position)
+            if index < 0:
+                break
+            position = index + 1
+            starts.append(position)
+        return starts
+
+    @staticmethod
+    def _row_col(line_starts: list[int], offset: int) -> tuple[int, int]:
+        row = bisect_right(line_starts, offset) - 1
+        if row < 0:
+            row = 0
+        return row, offset - line_starts[row]
+
+    @staticmethod
+    def find_matches(
+        text: str,
+        pattern: str,
+        ignorecase: bool = False,
+    ) -> list[SearchMatch]:
+        if not pattern:
+            return []
+
+        spans: list[tuple[int, int]] = []
+        if ignorecase:
+            # re.escape makes the pattern literal; re.IGNORECASE on ``str`` is
+            # Unicode-aware and independent of the process locale.
+            regex = re.compile(re.escape(pattern), re.IGNORECASE)
+            for found in regex.finditer(text):
+                spans.append((found.start(), found.end()))
+        else:
+            position = 0
+            length = len(pattern)
+            while True:
+                index = text.find(pattern, position)
+                if index < 0:
+                    break
+                spans.append((index, index + length))
+                position = index + length
+
+        line_starts = SearchEngine.line_starts(text)
+        matches: list[SearchMatch] = []
+        for start, end in spans:
+            start_row, start_col = SearchEngine._row_col(line_starts, start)
+            end_row, end_col = SearchEngine._row_col(line_starts, end)
+            matches.append(
+                SearchMatch(start, end, start_row, start_col, end_row, end_col)
+            )
+        return matches
+
+    @staticmethod
+    def find_all(
+        text: str, pattern: str, ignorecase: bool = False
+    ) -> list[SearchMatch]:
+        return SearchEngine.find_matches(text, pattern, ignorecase)
+
+    def find(self, text: str, pattern: str) -> list[SearchMatch]:
+        return self.find_matches(text, pattern, self.ignorecase)
+
+
+class SearchHighlightProcessor(Processor):
+    """Highlight Search Studio matches without discarding other processors.
+
+    It runs after the default processors and TabsProcessor, splits fragments
+    at match boundaries, and prepends the match style class so Pygments syntax
+    highlighting and selection styles are preserved.
+    """
+
+    def __init__(self, studio: "SearchStudio") -> None:
+        self._studio = studio
+
+    def apply_transformation(
+        self, transformation_input: TransformationInput
+    ) -> Transformation:
+        studio = self._studio
+        segments = studio.segments_for_render(
+            transformation_input.document.text,
+            transformation_input.buffer_control.buffer,
+            transformation_input.lineno,
+        )
+        if not segments:
+            return Transformation(transformation_input.fragments)
+
+        fragments = explode_text_fragments(transformation_input.fragments)
+        for start_col, end_col, match_index in segments:
+            from_pos = transformation_input.source_to_display(start_col)
+            to_pos = transformation_input.source_to_display(end_col)
+            if to_pos <= from_pos:
+                continue
+            style_class = (
+                "class:search-match.current"
+                if match_index == studio.current_index
+                else "class:search-match"
+            )
+            limit = min(to_pos, len(fragments))
+            for index in range(max(0, from_pos), limit):
+                old_style = fragments[index][0]
+                fragments[index] = (
+                    f"{style_class} {old_style}".strip(),
+                    fragments[index][1],
+                )
+        return Transformation(fragments)
+
+
+class SearchStudio:
+    """Bottom-panel multiline literal search and replace controller."""
+
+    STATE_CLOSED = "closed"
+    STATE_SEARCH = "search"
+    STATE_REPLACE = "replace"
+    MODE_SEARCH = "STUDIO_SEARCH"
+    MODE_REPLACE = "STUDIO_REPLACE"
+
+    def __init__(self, editor: "PyVim") -> None:
+        self.editor = editor
+        self.state = self.STATE_CLOSED
+        self.active_field = "search"
+        self.bound_entry: Optional[FileBuffer] = None
+        self.matches: list[SearchMatch] = []
+        self.current_index = -1
+        self.confirmation_active = False
+        self.confirmation_count = 0
+        self.confirmation_message = ""
+        self._confirmation_text: Optional[str] = None
+        self._confirmation_pattern = ""
+        self._confirmation_ignorecase = False
+        self._cache_valid = False
+        self._cache_text: Optional[str] = None
+        self._cache_pattern = ""
+        self._cache_ignorecase = False
+        self._line_starts: list[int] = [0]
+        self._line_segments: dict[int, list[tuple[int, int, int]]] = {}
+        self.highlight_processor = SearchHighlightProcessor(self)
+        self._panel = None
+        self.header_control: Optional[FormattedTextControl] = None
+        self.footer_control: Optional[FormattedTextControl] = None
+        self.header_window: Optional[Window] = None
+        self.footer_window: Optional[Window] = None
+        # Labels are dedicated one-row windows above each editable field so
+        # the input starts on its own row (no inline TextArea prompt).
+        self.find_label_control = FormattedTextControl("Find:")
+        self.replace_label_control = FormattedTextControl("Replace:")
+        self.find_label_window = Window(
+            content=self.find_label_control,
+            height=1,
+            style="class:studio.label",
+        )
+        self.replace_label_window = Window(
+            content=self.replace_label_control,
+            height=1,
+            style="class:studio.label",
+        )
+
+        # Independent input buffers: never file buffers, never saved, never
+        # allowed to affect the main buffer's modified state.
+        self.search_area = TextArea(
+            text="",
+            multiline=True,
+            wrap_lines=False,
+            height=lambda: self._field_dimension(self.search_area),
+            prompt="",
+            style="class:studio.field",
+            focusable=True,
+            completer=None,
+            auto_suggest=None,
+            history=None,
+        )
+        self.replace_area = TextArea(
+            text="",
+            multiline=True,
+            wrap_lines=False,
+            height=lambda: self._field_dimension(self.replace_area),
+            prompt="",
+            style="class:studio.field",
+            focusable=True,
+            completer=None,
+            auto_suggest=None,
+            history=None,
+        )
+        self.search_buffer = self.search_area.buffer
+        self.replace_buffer = self.replace_area.buffer
+        self.search_buffer.on_text_changed += self._on_search_text_changed
+        self.replace_buffer.on_text_changed += self._on_replace_text_changed
+
+    @staticmethod
+    def _field_dimension(area: TextArea) -> Dimension:
+        lines = max(1, area.buffer.document.line_count)
+        shown = min(3, lines)
+        # Reserve one blank row below the editable lines as the visual
+        # separator between the input and the following label or preview.
+        return Dimension(min=1, max=shown + 1, preferred=shown + 1)
+
+    def _panel_dimension(self) -> Dimension:
+        """Keep the bottom panel compact (at most 8 rows including header)."""
+        search_rows = self._field_dimension(self.search_area).preferred
+        if self.state == self.STATE_REPLACE:
+            replace_rows = self._field_dimension(self.replace_area).preferred
+            minimum = 6
+            preferred = 1 + 1 + search_rows + 1 + replace_rows + 1
+        else:
+            minimum = 4
+            preferred = 1 + 1 + search_rows + 1
+        preferred = max(minimum, min(preferred, 8))
+        return Dimension(min=minimum, preferred=preferred, max=preferred)
+
+    @property
+    def is_open(self) -> bool:
+        return self.state != self.STATE_CLOSED
+
+    @property
+    def mode(self) -> str:
+        return self.state
+
+    @property
+    def current_match(self) -> Optional[SearchMatch]:
+        if 0 <= self.current_index < len(self.matches):
+            return self.matches[self.current_index]
+        return None
+
+    @property
+    def search_text(self) -> str:
+        return self.search_buffer.text
+
+    @search_text.setter
+    def search_text(self, value: str) -> None:
+        self.search_buffer.set_document(
+            Document(value, len(value)), bypass_readonly=True
+        )
+
+    @property
+    def replace_text(self) -> str:
+        return self.replace_buffer.text
+
+    @replace_text.setter
+    def replace_text(self, value: str) -> None:
+        self.replace_buffer.set_document(
+            Document(value, len(value)), bypass_readonly=True
+        )
+
+    # -- Lifecycle ---------------------------------------------------------
+
+    def build_panel(self):
+        if self._panel is not None:
+            return self._panel
+        self.header_control = FormattedTextControl(self._header_fragments)
+        self.footer_control = FormattedTextControl(self._footer_fragments)
+        self.header_window = Window(
+            content=self.header_control, height=1, style="class:studio.header"
+        )
+        self.footer_window = Window(
+            content=self.footer_control, height=1, style="class:studio.preview"
+        )
+        replace_container = ConditionalContainer(
+            HSplit(
+                [self.replace_label_window, self.replace_area.window],
+                style="class:studio",
+            ),
+            filter=Condition(lambda: self.state == self.STATE_REPLACE),
+        )
+        inner = HSplit(
+            [
+                self.header_window,
+                self.find_label_window,
+                self.search_area.window,
+                replace_container,
+                self.footer_window,
+            ],
+            style="class:studio",
+            height=self._panel_dimension,
+        )
+        self._panel = ConditionalContainer(
+            inner, filter=Condition(lambda: self.state != self.STATE_CLOSED)
+        )
+        return self._panel
+
+    def focus_window(self):
+        if (
+            self.state == self.STATE_REPLACE
+            and self.active_field == "replace"
+        ):
+            return self.replace_area.window
+        return self.search_area.window
+
+    def active_buffer(self) -> Buffer:
+        if (
+            self.state == self.STATE_REPLACE
+            and self.active_field == "replace"
+        ):
+            return self.replace_buffer
+        return self.search_buffer
+
+    def open(self, mode: str = STATE_REPLACE) -> CommandResult:
+        if mode not in (self.STATE_SEARCH, self.STATE_REPLACE):
+            raise ValueError(f"invalid Search Studio mode: {mode}")
+        if self.state != self.STATE_CLOSED:
+            changed = self.state != mode
+            if (
+                self.bound_entry is not self.editor.current
+                or self.bound_entry not in self.editor.buffers
+            ):
+                # The active buffer changed without going through
+                # _switch_buffer(); rebind safely and drop stale results.
+                self.bound_entry = self.editor.current
+                self.active_field = "search"
+                self._clear_results()
+            self.state = mode
+            if self.state == self.STATE_SEARCH and self.active_field == "replace":
+                self.active_field = "search"
+            if changed or self.confirmation_active:
+                self._cancel_confirmation_state()
+            self._apply_mode()
+            label = (
+                "search & replace mode"
+                if mode == self.STATE_REPLACE
+                else "search-only mode"
+            )
+            self.editor.message = f"Search Studio switched to {label}"
+            self.editor._invalidate()
+            return CommandResult.success(self.editor.message)
+
+        self.bound_entry = self.editor.current
+        self.state = mode
+        self.active_field = "search"
+        self._cancel_confirmation_state()
+        self._clear_results()
+        self._place_field_cursor_at_end(self.search_buffer)
+        self._place_field_cursor_at_end(self.replace_buffer)
+        self._apply_mode()
+        self.editor.message = (
+            "Search Studio: Enter search, Tab switch fields, "
+            "F3/Shift+F3 next/prev, Ctrl+R replace current, "
+            "Ctrl+Shift+R replace all, Esc close"
+        )
+        self.editor._invalidate()
+        return CommandResult.success(self.editor.message)
+
+    def close(self, *, message: Optional[str] = None) -> CommandResult:
+        if self.state == self.STATE_CLOSED:
+            return CommandResult.success(self.editor.message)
+        self._cancel_confirmation_state()
+        self.state = self.STATE_CLOSED
+        self.bound_entry = None
+        self.active_field = "search"
+        self._clear_results()
+        self.editor._set_mode("NORMAL")
+        self.editor.message = (
+            message if message is not None else "Search Studio closed"
+        )
+        self.editor._invalidate()
+        return CommandResult.success(self.editor.message)
+
+    def _apply_mode(self) -> None:
+        self.editor._set_mode(
+            self.MODE_REPLACE
+            if self.state == self.STATE_REPLACE
+            else self.MODE_SEARCH
+        )
+
+    @staticmethod
+    def _place_field_cursor_at_end(buf: Buffer) -> None:
+        buf.cursor_position = len(buf.text)
+
+    def focus_field(self, field: str) -> None:
+        if field == "replace" and self.state != self.STATE_REPLACE:
+            field = "search"
+        self.active_field = field
+        if self.editor.layout is not None:
+            self.editor.layout.focus(self.focus_window())
+        self.editor._invalidate()
+
+    def switch_field(self, direction: int = 1) -> None:
+        if self.state != self.STATE_REPLACE:
+            self.focus_field("search")
+            return
+        target = "replace" if self.active_field == "search" else "search"
+        self.focus_field(target)
+
+    def insert_newline_in_active_field(self) -> None:
+        if self.state == self.STATE_CLOSED:
+            return
+        buf = self.active_buffer()
+        text = buf.text
+        pos = max(0, min(buf.cursor_position, len(text)))
+        # Assign the document atomically (like Buffer.insert_text does) but
+        # without firing on_text_insert, so this also works before an
+        # Application event loop is running.
+        buf.document = Document(text[:pos] + "\n" + text[pos:], pos + 1)
+        self.editor._invalidate()
+
+    def insert_text_in_active_field(self, data: str) -> None:
+        if self.state == self.STATE_CLOSED or not data:
+            return
+        buf = self.active_buffer()
+        text = buf.text
+        pos = max(0, min(buf.cursor_position, len(text)))
+        # Same atomic document assignment as the newline helper; avoids
+        # on_text_insert completer tasks that need a running event loop.
+        buf.document = Document(text[:pos] + data + text[pos:], pos + len(data))
+        self.editor._invalidate()
+
+    # -- Field/cache state -------------------------------------------------
+
+    def _on_search_text_changed(self, _buf: Buffer) -> None:
+        self._clear_results()
+        if self.confirmation_active:
+            self._cancel_confirmation_state()
+        if self.state != self.STATE_CLOSED:
+            self.editor._invalidate()
+
+    def _on_replace_text_changed(self, _buf: Buffer) -> None:
+        if self.confirmation_active:
+            self._cancel_confirmation_state()
+        if self.state != self.STATE_CLOSED:
+            self.editor._invalidate()
+
+    def invalidate(self) -> None:
+        """Invalidate cached matches after any main-buffer/option change."""
+        self._clear_results()
+        if self.state != self.STATE_CLOSED:
+            self.editor._invalidate()
+
+    def _clear_results(self) -> None:
+        self.matches = []
+        self.current_index = -1
+        self._cache_valid = False
+        self._cache_text = None
+        self._cache_pattern = ""
+        self._cache_ignorecase = False
+        self._line_starts = [0]
+        self._line_segments = {}
+
+    def _pattern(self) -> str:
+        return self.search_buffer.text
+
+    def _replacement(self) -> str:
+        return self.replace_buffer.text
+
+    def _ignorecase(self) -> bool:
+        return bool(self.editor._ignorecase)
+
+    def _cache_matches_current(self, text: Optional[str] = None) -> bool:
+        if not self._cache_valid or self.bound_entry is None:
+            return False
+        if text is None:
+            text = self.bound_entry.text_area.buffer.text
+        return (
+            self._cache_text is text
+            and self._cache_pattern == self._pattern()
+            and self._cache_ignorecase == self._ignorecase()
+        )
+
+    def _ensure_matches(
+        self, text: Optional[str] = None
+    ) -> list[SearchMatch]:
+        entry = self.bound_entry
+        if entry is None:
+            return []
+        if text is None:
+            text = entry.text_area.buffer.text
+        pattern = self._pattern()
+        if not pattern:
+            self._clear_results()
+            return []
+        if self._cache_matches_current(text):
+            return self.matches
+
+        ignorecase = self._ignorecase()
+        matches = SearchEngine.find_matches(text, pattern, ignorecase)
+        self.matches = matches
+        # Computing the cache is not navigation: leave the selection empty
+        # until Enter/F3/replace explicitly selects a match. This keeps live
+        # highlighting from making F3 skip the first match.
+        self.current_index = -1
+        self._cache_valid = True
+        self._cache_text = text
+        self._cache_pattern = pattern
+        self._cache_ignorecase = ignorecase
+        self._line_starts = SearchEngine.line_starts(text)
+        self._rebuild_line_segments()
+        return matches
+
+    def _rebuild_line_segments(self) -> None:
+        segments: dict[int, list[tuple[int, int, int]]] = {}
+        text = self._cache_text
+        if text is None:
+            self._line_segments = {}
+            return
+        starts = self._line_starts
+        text_len = len(text)
+        for index, match in enumerate(self.matches):
+            for row in range(match.start_row, match.end_row + 1):
+                if row < 0 or row >= len(starts):
+                    continue
+                line_start = starts[row]
+                line_end = (
+                    starts[row + 1] - 1
+                    if row + 1 < len(starts)
+                    else text_len
+                )
+                if line_end < line_start:
+                    line_end = line_start
+                seg_start = max(match.start, line_start) - line_start
+                seg_end = min(match.end, line_end) - line_start
+                if seg_end > seg_start:
+                    segments.setdefault(row, []).append(
+                        (seg_start, seg_end, index)
+                    )
+        self._line_segments = segments
+
+    def segments_for_render(
+        self, document_text: str, buffer: Buffer, lineno: int
+    ) -> list[tuple[int, int, int]] | tuple[()]:
+        if self.state == self.STATE_CLOSED or self.bound_entry is None:
+            return ()
+        if self.bound_entry.text_area.buffer is not buffer:
+            return ()
+        if self.editor.current is not self.bound_entry:
+            return ()
+        if not self._cache_matches_current(document_text):
+            if not self._pattern():
+                return ()
+            self._ensure_matches(document_text)
+            if not self._cache_valid:
+                return ()
+        return self._line_segments.get(lineno, ())
+
+    # -- UI text -----------------------------------------------------------
+
+    def counter_text(self) -> str:
+        if self.state == self.STATE_CLOSED:
+            return ""
+        if not self._pattern():
+            return "Empty search pattern"
+        if self.bound_entry is None or not self._cache_matches_current():
+            return "Press Enter to search"
+        if not self.matches:
+            return "No matches"
+        if 0 <= self.current_index < len(self.matches):
+            return f"Match {self.current_index + 1} of {len(self.matches)}"
+        return f"{len(self.matches)} matches"
+
+    @staticmethod
+    def _preview_escape(value: str, limit: int = 40) -> str:
+        shown = (
+            value.replace("\\", "\\\\")
+            .replace("\n", "\\n")
+            .replace("\t", "\\t")
+        )
+        if len(shown) > limit:
+            shown = shown[: limit - 1] + "…"
+        return shown
+
+    def preview_text(self) -> str:
+        if self.state != self.STATE_REPLACE:
+            return ""
+        return self._preview_label_text()
+
+    def _preview_label_text(self) -> str:
+        if not self._pattern():
+            return "Preview: enter a search pattern"
+        if self.bound_entry is None or not self._cache_matches_current():
+            return "Preview: press Enter to search"
+        if not self.matches:
+            return "Preview: no matches"
+        index = (
+            self.current_index
+            if 0 <= self.current_index < len(self.matches)
+            else 0
+        )
+        match = self.matches[index]
+        text = self._cache_text or ""
+        match_text = text[match.start:match.end]
+        if self.state != self.STATE_REPLACE:
+            return (
+                f'Preview: "{self._preview_escape(match_text)}" '
+                f"({len(self.matches)} occurrence(s))"
+            )
+        return (
+            f'Preview: "{self._preview_escape(match_text)}" -> '
+            f'"{self._preview_escape(self._replacement())}" '
+            f"({len(self.matches)} occurrence(s))"
+        )
+
+    def _header_fragments(self):
+        if self.state == self.STATE_CLOSED:
+            return []
+        label = (
+            "Search & Replace"
+            if self.state == self.STATE_REPLACE
+            else "Search only"
+        )
+        return [
+            ("class:studio.header", f" Search Studio [{label}] "),
+            ("class:studio.header", f" {self.counter_text()} "),
+        ]
+
+    def _footer_fragments(self):
+        if self.state == self.STATE_CLOSED:
+            return []
+        if self.confirmation_active:
+            return [
+                ("class:studio.confirm", f" {self.confirmation_message} ")
+            ]
+        # No padding spaces: the preview/label must start at column 0.
+        return [("class:studio.preview", self._preview_label_text())]
+
+    # -- Binding validation / navigation ----------------------------------
+
+    def _bound_entry(self) -> Optional[FileBuffer]:
+        if self.state == self.STATE_CLOSED:
+            return None
+        entry = self.bound_entry
+        if (
+            entry is None
+            or entry is not self.editor.current
+            or entry not in self.editor.buffers
+        ):
+            self.close(message="Buffer changed; Search Studio closed")
+            return None
+        return entry
+
+    def _select_current(self, *, scroll: bool = True) -> None:
+        if self.bound_entry is None:
+            return
+        if not (0 <= self.current_index < len(self.matches)):
+            return
+        match = self.matches[self.current_index]
+        buf = self.bound_entry.text_area.buffer
+        start = max(0, min(match.start, len(buf.text)))
+        if buf.cursor_position != start:
+            buf.cursor_position = start
+        if scroll:
+            self._reveal_match(match)
+
+    def _reveal_match(self, match: SearchMatch) -> None:
+        window = self.editor.editor_window
+        if window is None:
+            return
+        start_row = match.start_row
+        end_row = match.end_row
+        info = getattr(window, "render_info", None)
+        if info is not None:
+            height = max(1, info.window_height)
+            top = window.vertical_scroll
+            if start_row < top:
+                window.vertical_scroll = max(0, start_row)
+            elif end_row >= top + height:
+                window.vertical_scroll = max(
+                    0, min(start_row, end_row - height + 1)
+                )
+        else:
+            window.vertical_scroll = max(0, start_row - 1)
+
+    def refresh_search(self) -> CommandResult:
+        entry = self._bound_entry()
+        if entry is None:
+            return CommandResult.failure(self.editor.message, "runtime")
+        if not self._pattern():
+            self._clear_results()
+            self.editor.message = "Empty search pattern"
+            self.editor._invalidate()
+            return CommandResult.failure(self.editor.message, "usage")
+        matches = self._ensure_matches(entry.text_area.buffer.text)
+        if not matches:
+            self.editor.message = "Pattern not found"
+            self.editor._invalidate()
+            return CommandResult.failure(self.editor.message, "runtime")
+        self.current_index = 0
+        self._select_current(scroll=True)
+        self.editor.message = f"Match 1 of {len(matches)}"
+        self.editor._invalidate()
+        return CommandResult.success(self.editor.message)
+
+    def refresh_replace_preview(self) -> CommandResult:
+        entry = self._bound_entry()
+        if entry is None:
+            return CommandResult.failure(self.editor.message, "runtime")
+        if not self._pattern():
+            self._clear_results()
+            self.editor.message = "Empty search pattern"
+            self.editor._invalidate()
+            return CommandResult.failure(self.editor.message, "usage")
+        matches = self._ensure_matches(entry.text_area.buffer.text)
+        if not matches:
+            self.editor.message = "Pattern not found"
+            self.editor._invalidate()
+            return CommandResult.failure(self.editor.message, "runtime")
+        if not (0 <= self.current_index < len(matches)):
+            self.current_index = 0
+        self._select_current(scroll=True)
+        self.editor.message = "Replace preview updated"
+        self.editor._invalidate()
+        return CommandResult.success(self.editor.message)
+
+    def handle_enter(self) -> CommandResult:
+        if self.confirmation_active:
+            return CommandResult.failure(self.editor.message, "runtime")
+        if (
+            self.state == self.STATE_REPLACE
+            and self.active_field == "replace"
+        ):
+            return self.refresh_replace_preview()
+        return self.refresh_search()
+
+    def next_match(self) -> CommandResult:
+        return self._navigate(1)
+
+    def previous_match(self) -> CommandResult:
+        return self._navigate(-1)
+
+    def _navigate(self, direction: int) -> CommandResult:
+        entry = self._bound_entry()
+        if entry is None:
+            return CommandResult.failure(self.editor.message, "runtime")
+        if not self._pattern():
+            self._clear_results()
+            self.editor.message = "Empty search pattern"
+            self.editor._invalidate()
+            return CommandResult.failure(self.editor.message, "usage")
+        text = entry.text_area.buffer.text
+        had_selection = (
+            self._cache_matches_current(text)
+            and 0 <= self.current_index < len(self.matches)
+        )
+        matches = self._ensure_matches(text)
+        if not matches:
+            self.editor.message = "Pattern not found"
+            self.editor._invalidate()
+            return CommandResult.failure(self.editor.message, "runtime")
+        if not had_selection:
+            self.current_index = 0 if direction >= 0 else len(matches) - 1
+        else:
+            self.current_index = (
+                self.current_index + direction
+            ) % len(matches)
+        self._select_current(scroll=True)
+        self.editor.message = (
+            f"Match {self.current_index + 1} of {len(matches)}"
+        )
+        self.editor._invalidate()
+        return CommandResult.success(self.editor.message)
+
+    # -- Replacement -------------------------------------------------------
+
+    @staticmethod
+    def _match_is_valid(
+        text: str,
+        match: SearchMatch,
+        pattern: str,
+        ignorecase: bool,
+    ) -> bool:
+        if not (0 <= match.start < match.end <= len(text)):
+            return False
+        actual = text[match.start:match.end]
+        if ignorecase:
+            return (
+                re.fullmatch(re.escape(pattern), actual, re.IGNORECASE)
+                is not None
+            )
+        return actual == pattern
+
+    def replace_current(self) -> CommandResult:
+        if self.state == self.STATE_CLOSED:
+            self.editor.message = "Search Studio is not open"
+            return CommandResult.failure(self.editor.message, "runtime")
+        if self.state != self.STATE_REPLACE:
+            self.editor.message = (
+                "Replace requires Search & Replace mode (:sr sr)"
+            )
+            return CommandResult.failure(self.editor.message, "usage")
+        if self.confirmation_active:
+            self.editor.message = (
+                "Replace all confirmation is pending; press Y or N"
+            )
+            return CommandResult.failure(self.editor.message, "runtime")
+        entry = self._bound_entry()
+        if entry is None:
+            return CommandResult.failure(self.editor.message, "runtime")
+        pattern = self._pattern()
+        if not pattern:
+            self._clear_results()
+            self.editor.message = "Empty search pattern"
+            self.editor._invalidate()
+            return CommandResult.failure(self.editor.message, "usage")
+
+        text = entry.text_area.buffer.text
+        matches = self._ensure_matches(text)
+        if not matches:
+            self.editor.message = "No match to replace"
+            self.editor._invalidate()
+            return CommandResult.failure(self.editor.message, "runtime")
+
+        ignorecase = self._ignorecase()
+        if not (0 <= self.current_index < len(matches)):
+            self.current_index = 0
+        match = matches[self.current_index]
+        if not self._match_is_valid(text, match, pattern, ignorecase):
+            # Never silently replace a different occurrence when the
+            # selected offset no longer matches the buffer text.
+            self._cache_valid = False
+            self._line_segments = {}
+            self.current_index = -1
+            self._ensure_matches(text)
+            self.editor.message = "Stale match offset; refresh search"
+            self.editor._invalidate()
+            return CommandResult.failure(self.editor.message, "runtime")
+
+        self._select_current(scroll=True)
+        replacement = self._replacement()
+        new_text = text[:match.start] + replacement + text[match.end:]
+        entry.text_area.buffer.cursor_position = match.start
+        self.editor._replace_text(new_text, record_undo=True)
+        self._refresh_after_replacement(
+            entry, match.start, len(replacement)
+        )
+        self.editor.message = "Replaced 1 occurrence"
+        self.editor._invalidate()
+        return CommandResult.success(self.editor.message)
+
+    def _refresh_after_replacement(
+        self,
+        entry: FileBuffer,
+        replace_start: int,
+        replacement_length: int,
+    ) -> None:
+        self._cache_valid = False
+        self._cache_text = None
+        self._line_segments = {}
+        self.current_index = -1
+        new_text = entry.text_area.buffer.text
+        matches = self._ensure_matches(new_text)
+        if matches:
+            target = replace_start + replacement_length
+            next_index = 0
+            for index, match in enumerate(matches):
+                if match.start >= target:
+                    next_index = index
+                    break
+            self.current_index = next_index
+            self._select_current(scroll=True)
+        else:
+            self.current_index = -1
+
+    def request_replace_all(self) -> CommandResult:
+        if self.state == self.STATE_CLOSED:
+            self.editor.message = "Search Studio is not open"
+            return CommandResult.failure(self.editor.message, "runtime")
+        if self.state != self.STATE_REPLACE:
+            self.editor.message = (
+                "Replace requires Search & Replace mode (:sr sr)"
+            )
+            return CommandResult.failure(self.editor.message, "usage")
+        if self.confirmation_active:
+            return CommandResult.success(self.editor.message)
+        entry = self._bound_entry()
+        if entry is None:
+            return CommandResult.failure(self.editor.message, "runtime")
+        pattern = self._pattern()
+        if not pattern:
+            self._clear_results()
+            self.editor.message = "Empty search pattern"
+            self.editor._invalidate()
+            return CommandResult.failure(self.editor.message, "usage")
+        text = entry.text_area.buffer.text
+        matches = self._ensure_matches(text)
+        if not matches:
+            self.editor.message = "No match to replace"
+            self.editor._invalidate()
+            return CommandResult.failure(self.editor.message, "runtime")
+
+        self.confirmation_active = True
+        self.confirmation_count = len(matches)
+        self.confirmation_message = (
+            f"Replace all {len(matches)} occurrences? "
+            "[Y] Confirm [N] Cancel [Esc] Cancel"
+        )
+        self._confirmation_text = text
+        self._confirmation_pattern = pattern
+        self._confirmation_ignorecase = self._ignorecase()
+        self.editor.message = self.confirmation_message
+        self.editor._invalidate()
+        return CommandResult.success(self.editor.message)
+
+    def _cancel_confirmation_state(self) -> None:
+        self.confirmation_active = False
+        self.confirmation_count = 0
+        self.confirmation_message = ""
+        self._confirmation_text = None
+        self._confirmation_pattern = ""
+        self._confirmation_ignorecase = False
+
+    def cancel_replace_all(self) -> CommandResult:
+        if not self.confirmation_active:
+            return CommandResult.success(self.editor.message)
+        self._cancel_confirmation_state()
+        self.editor.message = "Replace all cancelled"
+        self.editor._invalidate()
+        return CommandResult.success(self.editor.message)
+
+    def confirm_replace_all(self) -> CommandResult:
+        if not self.confirmation_active:
+            self.editor.message = "No Replace All confirmation pending"
+            return CommandResult.failure(self.editor.message, "runtime")
+        count = self.confirmation_count
+        snapshot_text = self._confirmation_text
+        pattern = self._confirmation_pattern
+        ignorecase = self._confirmation_ignorecase
+        entry = self._bound_entry()
+        if entry is None:
+            self._cancel_confirmation_state()
+            return CommandResult.failure(self.editor.message, "runtime")
+        text = entry.text_area.buffer.text
+        if text is not snapshot_text and text != snapshot_text:
+            self._cancel_confirmation_state()
+            self.editor.message = (
+                "Buffer changed; refresh search before replacing all"
+            )
+            self.editor._invalidate()
+            return CommandResult.failure(self.editor.message, "runtime")
+        if self._pattern() != pattern or self._ignorecase() != ignorecase:
+            self._cancel_confirmation_state()
+            self.editor.message = "Search changed; confirmation cancelled"
+            self.editor._invalidate()
+            return CommandResult.failure(self.editor.message, "runtime")
+        matches = SearchEngine.find_matches(text, pattern, ignorecase)
+        if not matches or len(matches) != count:
+            self._cancel_confirmation_state()
+            self.editor.message = (
+                "Matches changed; refresh search before replacing all"
+            )
+            self.editor._invalidate()
+            return CommandResult.failure(self.editor.message, "runtime")
+        for match in matches:
+            if not self._match_is_valid(text, match, pattern, ignorecase):
+                self._cancel_confirmation_state()
+                self.editor.message = "Stale match offset; refresh search"
+                self.editor._invalidate()
+                return CommandResult.failure(self.editor.message, "runtime")
+
+        replacement = self._replacement()
+        pieces: list[str] = []
+        cursor = 0
+        for match in matches:
+            pieces.append(text[cursor:match.start])
+            pieces.append(replacement)
+            cursor = match.end
+        pieces.append(text[cursor:])
+        new_text = "".join(pieces)
+
+        first_start = matches[0].start
+        entry.text_area.buffer.cursor_position = first_start
+        self._cancel_confirmation_state()
+        self.editor._replace_text(new_text, record_undo=True)
+        self._refresh_after_replacement(
+            entry, first_start, len(replacement)
+        )
+        self.editor.message = f"Replaced {count} occurrence(s)"
+        self.editor._invalidate()
+        return CommandResult.success(self.editor.message)
+
+
 class PyVim:
     def __init__(
         self,
@@ -889,7 +2126,19 @@ class PyVim:
         # inherited indent is removed so indentation does not stack.
         self._auto_indent_state: Optional[tuple[int, str]] = None
 
+        # UI objects stay None until _build_ui() runs. Editor state above is
+        # always valid on its own so startup configuration can be applied
+        # headlessly before the terminal UI exists.
         self.app: Optional[Application] = None
+        self.status_control: Optional[FormattedTextControl] = None
+        self.message_control: Optional[FormattedTextControl] = None
+        self.status_window: Optional[Window] = None
+        self.message_window: Optional[Window] = None
+        self.command_window: Optional[Window] = None
+        self.editor_window: Optional[Window] = None
+        self.layout: Optional[Layout] = None
+        self.kb: Optional[KeyBindings] = None
+        self.style: Optional[Style] = None
 
         # Raw input accumulates here for a very short moment so a paste that
         # arrives in several reads can be treated as one atomic paste.
@@ -917,6 +2166,11 @@ class PyVim:
         self._wrap_lines = False
 
         self._show_line_numbers = True
+
+        # Search Studio owns independent input buffers and a bottom panel.
+        # It is created before buffers so every editor BufferControl can get
+        # the match-highlighting processor appended after TabsProcessor.
+        self.search_studio = SearchStudio(self)
 
         if not paths:
             paths = [""]
@@ -1060,9 +2314,19 @@ class PyVim:
                 char2=" ",
             )
         )
+        # Appended after TabsProcessor so match columns can be mapped through
+        # the display transformation; default processors stay untouched.
+        control.input_processors.append(
+            self.search_studio.highlight_processor
+        )
         # Observe insertions so inherited auto-indent can be corrected when
         # the user pastes a line that already carries its own indentation.
         area.buffer.on_text_insert += self._handle_auto_indent_insert
+        area.buffer.on_text_changed += (
+            lambda _buf, _entry=entry: self._on_buffer_text_changed(
+                _entry, _buf
+            )
+        )
         self.buffers.append(entry)
 
         key = id(entry)
@@ -1128,6 +2392,7 @@ class PyVim:
 
         body = HSplit([
             self.editor_window,
+            self.search_studio.build_panel(),
             self.status_window,
             self.message_window,
             self.command_window,
@@ -1143,6 +2408,15 @@ class PyVim:
             "message": "bg:#20242c #a3be8c",
             "command": "bg:#20242c #eceff4",
             "command.prompt": "bg:#20242c #88c0d0 bold",
+            "studio": "bg:#20242c #d8dee9",
+            "studio.header": "bg:#3b4252 #eceff4 bold",
+            "studio.label": "bg:#20242c #88c0d0 bold",
+            "studio.field": "bg:#20242c #eceff4",
+            "studio.preview": "bg:#20242c #ebcb8b",
+            "studio.hint": "bg:#20242c #88c0d0",
+            "studio.confirm": "bg:#bf616a #ffffff bold",
+            "search-match": "bg:#4c566a #eceff4",
+            "search-match.current": "bg:#ebcb8b #101318 bold",
         })
 
         self.app = Application(
@@ -1154,7 +2428,17 @@ class PyVim:
             editing_mode=EditingMode.EMACS,
         )
         self.app.ttimeoutlen = 0.05  # Esc langsung responsif
-        self._set_mode("NORMAL")
+        # Install input normalisation/debouncing now so callers that start
+        # the Application directly (not via run()) get the same key handling.
+        self._install_paste_burst_detection()
+        if self.search_studio.is_open:
+            self._set_mode(
+                SearchStudio.MODE_REPLACE
+                if self.search_studio.state == SearchStudio.STATE_REPLACE
+                else SearchStudio.MODE_SEARCH
+            )
+        else:
+            self._set_mode("NORMAL")
 
     def _status_fragments(self):
         entry = self.current
@@ -1209,10 +2493,23 @@ class PyVim:
         if mode not in ("VISUAL", "VISUAL LINE"):
             self._clear_all_selections()
 
-        if mode in ("COMMAND", "SEARCH"):
-            self.layout.focus(self.command_window)
-        else:
-            self.layout.focus(self.editor_window)
+        # Focus is a pure UI concern: only touch the layout when the UI has
+        # been built (startup configuration runs before the terminal UI).
+        if self.layout is not None:
+            studio = getattr(self, "search_studio", None)
+            if (
+                studio is not None
+                and studio.is_open
+                and mode
+                in (SearchStudio.MODE_SEARCH, SearchStudio.MODE_REPLACE)
+            ):
+                target_window = studio.focus_window()
+            elif mode in ("COMMAND", "SEARCH"):
+                target_window = self.command_window
+            else:
+                target_window = self.editor_window
+            if target_window is not None:
+                self.layout.focus(target_window)
 
         self._invalidate()
 
@@ -1227,6 +2524,11 @@ class PyVim:
             Document(text=text, cursor_position=pos),
             bypass_readonly=True,
         )
+
+    def _on_buffer_text_changed(self, entry: FileBuffer, buf: Buffer) -> None:
+        studio = getattr(self, "search_studio", None)
+        if studio is not None and studio.is_open:
+            studio.invalidate()
 
     def _on_buffer_cursor_changed(self, key: int, buf: Buffer) -> None:
         """Track the cursor position while the buffer matches its baseline.
@@ -1299,6 +2601,9 @@ class PyVim:
         self._set_buffer_text(area.buffer, text, cursor)
         self._last_snapshot[key] = text
         self._baseline_cursor[key] = cursor
+        studio = getattr(self, "search_studio", None)
+        if studio is not None and studio.is_open:
+            studio.invalidate()
 
     def _snapshot(self) -> None:
         entry = self.current
@@ -1333,6 +2638,9 @@ class PyVim:
         self._set_buffer_text(area.buffer, value, cursor)
         self._last_snapshot[key] = value
         self._baseline_cursor[key] = min(cursor, len(value))
+        studio = getattr(self, "search_studio", None)
+        if studio is not None and studio.is_open:
+            studio.invalidate()
 
     def _replace_char_at_cursor(self, ch: str) -> None:
         buf = self.current.text_area.buffer
@@ -1551,6 +2859,65 @@ class PyVim:
             return True
         return isinstance(key, str) and len(key) == 1 and key.isprintable()
 
+    def _normalize_special_keys(self, keys: list[KeyPress]) -> list[KeyPress]:
+        """Map raw terminal sequences to keys Search Studio can bind.
+
+        prompt_toolkit 3.0.x parses Shift+F3 as a CPR response and splits
+        modifyOtherKeys/CSI-u sequences for letters and modified Enter into
+        individual characters. Recognising them here keeps those sequences
+        from being inserted as literal text or closing the panel via Esc.
+        """
+        if not keys or any(
+            key_press.key == Keys.BracketedPaste for key_press in keys
+        ):
+            return keys
+
+        result: list[KeyPress] = []
+        index = 0
+        count = len(keys)
+        while index < count:
+            key_press = keys[index]
+            data = key_press.data or ""
+            matched_sequence = None
+            next_index = index
+            if data in _SPECIAL_KEY_SEQUENCES:
+                matched_sequence = data
+                next_index = index + 1
+            else:
+                for sequence in _SPECIAL_KEY_SEQUENCES:
+                    accumulated = ""
+                    cursor = index
+                    while cursor < count and len(accumulated) < len(sequence):
+                        accumulated += keys[cursor].data or ""
+                        cursor += 1
+                    if accumulated == sequence:
+                        matched_sequence = sequence
+                        next_index = cursor
+                        break
+            if matched_sequence is not None:
+                if matched_sequence in _CTRL_SHIFT_R_SEQUENCES:
+                    result.append(
+                        KeyPress(Keys.ControlR, data=matched_sequence)
+                    )
+                elif matched_sequence in _SHIFT_F3_SEQUENCES:
+                    # ESC[1;2R is also a valid cursor-position response, so
+                    # only reinterpret it as Shift+F3 while Search Studio is
+                    # open. Otherwise leave it for prompt_toolkit's CPR logic.
+                    if not self.search_studio.is_open:
+                        result.extend(keys[index:next_index])
+                        index = next_index
+                        continue
+                    result.append(KeyPress(Keys.F13, data=matched_sequence))
+                elif matched_sequence in _CTRL_ENTER_SEQUENCES:
+                    result.append(
+                        KeyPress(Keys.ControlM, data=matched_sequence)
+                    )
+                index = next_index
+                continue
+            result.append(key_press)
+            index += 1
+        return result
+
     def _coalesce_paste_burst(self, keys: list[KeyPress]) -> list[KeyPress]:
         """Turn a raw key burst into one BracketedPaste event.
 
@@ -1563,6 +2930,7 @@ class PyVim:
         """
         if not keys:
             return keys
+        keys = self._normalize_special_keys(keys)
         if any(key_press.key == Keys.BracketedPaste for key_press in keys):
             return keys
 
@@ -2865,13 +4233,13 @@ class PyVim:
                 self._verify_external_state(entry, target_path)
 
         try:
-            parent = target_path.parent
-            if str(parent) not in ("", "."):
-                parent.mkdir(parents=True, exist_ok=True)
             # Fail fast before writing a temporary file, then re-check right
             # before the atomic replace in case the file changed meanwhile.
             verify()
-            atomic_write_bytes(
+            parent = target_path.parent
+            if str(parent) not in ("", "."):
+                parent.mkdir(parents=True, exist_ok=True)
+            written_fingerprint = atomic_write_bytes(
                 target_path,
                 data,
                 verify=verify if same_file and not force else None,
@@ -2883,7 +4251,6 @@ class PyVim:
             self.message = f"Write error: {exc}"
             return False
 
-        real_target = resolve_symlink_target(target_path)
         entry.path = target_path
         entry.name = str(target_path)
         entry.text_area.lexer = self._make_lexer(target_path)
@@ -2893,7 +4260,10 @@ class PyVim:
         entry.default_eol = dominant_eol(terminators)
         entry.final_newline = bool(terminators and terminators[-1])
         entry.preserve_final_newline = True
-        entry.fingerprint = file_fingerprint(real_target)
+        # atomic_write_bytes() fingerprints the exact inode/mode/content it
+        # installed, so a concurrent writer right after the replace is not
+        # mistaken for our own save.
+        entry.fingerprint = written_fingerprint
         entry.fingerprint_path = fingerprint_path_key(target_path)
         entry.load_warning = ""
 
@@ -2915,11 +4285,21 @@ class PyVim:
             self.current, filename, force=force, quiet=quiet
         )
 
-    def _open_file(self, filename: str) -> None:
+    def _save_command(
+        self,
+        filename: Optional[str] = None,
+        *,
+        force: bool = False,
+    ) -> CommandResult:
+        if self._save(filename, force=force):
+            return CommandResult.success(self.message)
+        return CommandResult.failure(self.message, "runtime")
+
+    def _open_file(self, filename: str) -> CommandResult:
         filename = filename.strip()
         if not filename:
             self.message = "Usage: :e filename"
-            return
+            return CommandResult.failure(self.message, "usage")
 
         path = Path(filename).expanduser()
 
@@ -2932,24 +4312,27 @@ class PyVim:
                 ):
                     self._switch_buffer(i)
                     self.message = f"Buffer {i + 1}: {entry.name}"
-                    return
+                    return CommandResult.success(self.message)
         except OSError as exc:
             self.message = f"Open error: {exc}"
-            return
+            return CommandResult.failure(self.message, "runtime")
 
         try:
             entry = self._add_buffer(filename)
         except FileLoadError as exc:
             self.message = str(exc)
-            return
+            return CommandResult.failure(self.message, "runtime")
 
         self._switch_buffer(len(self.buffers) - 1)
         self.message = entry.load_warning or f"Opened {filename}"
+        return CommandResult.success(self.message)
 
-    def _delete_buffer(self, index: int, *, force: bool = False) -> None:
+    def _delete_buffer(
+        self, index: int, *, force: bool = False
+    ) -> CommandResult:
         if not 0 <= index < len(self.buffers):
             self.message = "Invalid buffer number"
-            return
+            return CommandResult.failure(self.message, "runtime")
 
         entry = self.buffers[index]
         if entry.modified and not force:
@@ -2957,7 +4340,7 @@ class PyVim:
                 f'Buffer {index + 1} "{entry.name}" has unsaved changes. '
                 "Use :bd! to discard them or write the buffer first"
             )
-            return
+            return CommandResult.failure(self.message, "runtime")
 
         deleted_name = entry.name
         if entry is self.current:
@@ -2965,6 +4348,10 @@ class PyVim:
             # before the buffer (and its history) is discarded.
             self._snapshot()
 
+        if self.search_studio.is_open:
+            self.search_studio.close(
+                message="Buffer changed; Search Studio closed"
+            )
         self._clear_all_selections()
         self.buffers.pop(index)
         self._forget_buffer_state(entry)
@@ -2983,12 +4370,13 @@ class PyVim:
         self._replace_origin.clear()
         self._refresh_layout()
         self.message = f'Buffer {index + 1} "{deleted_name}" deleted'
+        return CommandResult.success(self.message)
 
-    def _write_all(self, *, force: bool = False) -> bool:
+    def _write_all(self, *, force: bool = False) -> CommandResult:
         targets = [entry for entry in self.buffers if entry.modified]
         if not targets:
             self.message = "No modified buffers to write"
-            return True
+            return CommandResult.success(self.message)
 
         written = 0
         errors: list[str] = []
@@ -3002,13 +4390,22 @@ class PyVim:
                 f"wall: wrote {written} buffer(s), "
                 f"{len(errors)} failed: " + "; ".join(errors)
             )
-            return False
+            return CommandResult.failure(self.message, "runtime")
         self.message = f"{written} buffer(s) written"
-        return True
+        return CommandResult.success(self.message)
 
     def _switch_buffer(self, new_index: int) -> None:
         if not self.buffers:
             return
+
+        # Search Studio is bound to the active buffer; switching closes it
+        # safely so stale offsets can never replace text in another buffer.
+        studio_closed = False
+        if self.search_studio.is_open:
+            self.search_studio.close(
+                message="Buffer changed; Search Studio closed"
+            )
+            studio_closed = True
 
         # Finish the current edit session so typed-but-not-yet-snapshotted
         # changes do not get lost from the undo history.
@@ -3024,77 +4421,124 @@ class PyVim:
             f"Buffer {self.current_index + 1}/{len(self.buffers)}: "
             f"{entry.name}{modified}"
         )
+        if studio_closed:
+            self.message += " (Search Studio closed)"
+
+    def _refresh_number_margin(self) -> None:
+        """Apply the ``number`` option to the editor window when UI exists."""
+        window = self.editor_window
+        if window is not None:
+            window.left_margins = (
+                [NumberedMargin()] if self._show_line_numbers else []
+            )
 
     def _refresh_layout(self) -> None:
-        self.editor_window.content = self.current.text_area.control
-        self.editor_window.left_margins = (
-            [NumberedMargin()] if self._show_line_numbers else []
-        )
+        window = self.editor_window
+        if window is not None:
+            window.content = self.current.text_area.control
+            self._refresh_number_margin()
         self._set_mode(self.mode)
 
-    def _execute_command(self, command: str) -> None:
+    def _search_studio_command(self, command: str) -> CommandResult:
+        parts = command.split()
+        head = parts[0] if parts else ""
+        args = parts[1:]
+        if head not in ("sr", "search-ui"):
+            self.message = f"Not an editor command: {command}"
+            return CommandResult.failure(self.message, "unknown-command")
+        if not args:
+            mode = SearchStudio.STATE_REPLACE
+        elif args == ["s"]:
+            mode = SearchStudio.STATE_SEARCH
+        elif args == ["sr"]:
+            mode = SearchStudio.STATE_REPLACE
+        else:
+            self.message = (
+                "Usage: :sr [s|sr] (or :search-ui [s|sr]) ? "
+                "s = search only, sr = search & replace"
+            )
+            return CommandResult.failure(self.message, "usage")
+        return self.search_studio.open(mode)
+
+    def _execute_command(self, command: str) -> CommandResult:
+        """Execute an Ex command and return a structured result.
+
+        Interactive callers use ``self.message`` for display; startup
+        configuration and ``--cmd`` use the returned CommandResult (never
+        message-text matching) to detect failures and warnings.
+        """
         command = command.strip()
+        # Interactive Ex mode supplies the colon as a prompt prefix, while
+        # --cmd callers may include it. Accept both forms.
+        if command.startswith(":"):
+            command = command[1:].strip()
 
         if not command:
             self._set_mode("NORMAL")
-            return
+            return CommandResult.success()
 
         if command in ("q", "quit"):
-            self._quit_editor(force=False)
+            result = self._quit_editor(force=False)
 
         elif command in ("q!", "quit!"):
-            self._quit_editor(force=True)
+            result = self._quit_editor(force=True)
 
         elif command in ("qall", "qa", "quitall"):
-            self._quit_editor(force=False)
+            result = self._quit_editor(force=False)
 
         elif command in ("qall!", "qa!", "quitall!"):
-            self._quit_editor(force=True)
+            result = self._quit_editor(force=True)
 
         elif command in ("wall", "wa"):
-            self._write_all(force=False)
+            result = self._write_all(force=False)
 
         elif command in ("wall!", "wa!"):
-            self._write_all(force=True)
+            result = self._write_all(force=True)
 
         elif command in ("w", "write"):
-            self._save()
+            result = self._save_command()
 
         elif command in ("w!", "write!"):
-            self._save(force=True)
+            result = self._save_command(force=True)
 
         elif command == "wq":
             # Save current buffer, then refuse to exit if another buffer
             # still contains unsaved changes.
-            if self._save():
-                self._quit_editor(force=False)
+            result = self._save_command()
+            if result.ok:
+                result = self._quit_editor(force=False)
 
         elif command in ("x", "xit"):
             if not self.current.modified:
-                self._quit_editor(force=False)
-            elif self._save():
-                self._quit_editor(force=False)
+                result = self._quit_editor(force=False)
+            else:
+                result = self._save_command()
+                if result.ok:
+                    result = self._quit_editor(force=False)
 
         elif command.startswith(("w ", "write ")):
-            self._save(command.split(maxsplit=1)[1].strip())
+            result = self._save_command(command.split(maxsplit=1)[1].strip())
 
         elif command.startswith(("w! ", "write! ")):
-            self._save(
+            result = self._save_command(
                 command.split(maxsplit=1)[1].strip(),
                 force=True,
             )
 
         elif command == "e":
             self.message = "Usage: :e filename"
+            result = CommandResult.failure(self.message, "usage")
 
         elif command.startswith("e "):
-            self._open_file(command[2:].strip())
+            result = self._open_file(command[2:].strip())
 
         elif command in ("bn", "bnext"):
             self._switch_buffer(self.current_index + 1)
+            result = CommandResult.success(self.message)
 
         elif command in ("bp", "bprev"):
             self._switch_buffer(self.current_index - 1)
+            result = CommandResult.success(self.message)
 
         elif re.fullmatch(r"b(?:d(?:elete)?)(!)?(?:\s+\d+)?", command):
             match = re.fullmatch(r"b(?:d(?:elete)?)(!)?(?:\s+(\d+))?", command)
@@ -3102,7 +4546,7 @@ class PyVim:
             index = self.current_index
             if match and match.group(2):
                 index = int(match.group(2)) - 1
-            self._delete_buffer(index, force=force)
+            result = self._delete_buffer(index, force=force)
 
         elif command in ("ls", "buffers"):
             names = [
@@ -3112,43 +4556,57 @@ class PyVim:
                 for i, entry in enumerate(self.buffers)
             ]
             self.message = " | ".join(names)
+            result = CommandResult.success(self.message)
 
         elif command.startswith("buffer "):
             try:
                 index = int(command.split(maxsplit=1)[1]) - 1
                 if not 0 <= index < len(self.buffers):
                     raise ValueError
-                self._switch_buffer(index)
             except ValueError:
                 self.message = "Invalid buffer number"
+                result = CommandResult.failure(self.message, "runtime")
+            else:
+                self._switch_buffer(index)
+                result = CommandResult.success(self.message)
 
         elif command == "set":
             self.message = "Usage: :set option[=value] (try :set all)"
+            result = CommandResult.failure(self.message, "usage")
 
         elif command.startswith("set "):
-            self._set_option(command[4:].strip())
+            result = self._set_option(command[4:].strip())
 
-        elif command.startswith("s/") or command.startswith("%s/"):
-            self._substitute(command)
+        elif re.match(r"^(?:[^\s/]+\s*)?s/", command):
+            result = self._substitute(command)
+
+        elif command.split(maxsplit=1)[0] in ("sr", "search-ui"):
+            result = self._search_studio_command(command)
 
         elif command in ("help", "h"):
             self.message = (
                 "i/a/o/O insert | R replace | d/y/c/</> operators | "
                 "counts, dd/yy/cc, gg/G, J, ~, r | / ? search, n/N next | "
-                ":w :w! :wall :q :qall :bd :bn :bp | :set all"
+                ":sr [s|sr] / :search-ui | :w :w! :wall :q :qall :bd :bn :bp | "
+                ":set all"
             )
+            result = CommandResult.success(self.message)
 
         elif command.isdigit():
             self._goto_line(int(command))
+            result = CommandResult.success(self.message)
 
         elif command.startswith("!"):
             self.message = "External shell commands are not enabled in this build"
+            result = CommandResult.warn(self.message)
 
         else:
             self.message = f"Not an editor command: {command}"
+            result = CommandResult.failure(self.message, "unknown-command")
 
         if self.mode == "COMMAND":
             self._set_mode("NORMAL")
+        return result
 
     _OPTION_ALIASES = {
         "ts": "tabstop",
@@ -3167,31 +4625,116 @@ class PyVim:
         "wrap": "_wrap_lines",
     }
 
+    _NUMERIC_ATTRIBUTES = {
+        "tabstop": "_tabstop",
+        "shiftwidth": "_shiftwidth",
+        "maxfilesize": "_max_file_size",
+        "undolevels": "_undo_levels",
+        "undomaxchars": "_undo_max_chars",
+    }
+
     def _option_value(self, name: str) -> bool | int:
-        if name == "tabstop":
-            return self._tabstop
-        if name == "shiftwidth":
-            return self._shiftwidth
+        if name in self._NUMERIC_ATTRIBUTES:
+            return getattr(self, self._NUMERIC_ATTRIBUTES[name])
         return getattr(self, self._TOGGLE_ATTRIBUTES[name])
 
     def _set_toggle(self, name: str, enabled: bool) -> str:
         setattr(self, self._TOGGLE_ATTRIBUTES[name], enabled)
+        if name == "ignorecase":
+            studio = getattr(self, "search_studio", None)
+            if studio is not None:
+                studio.invalidate()
 
         if name == "number":
-            self.editor_window.left_margins = (
-                [NumberedMargin()] if enabled else []
-            )
+            # State is already updated; only refresh the UI if it exists.
+            self._refresh_number_margin()
             return f"Line numbers {'enabled' if enabled else 'disabled'}"
         if name == "wrap":
             return f"Wrap {'enabled' if enabled else 'disabled'}"
         return f"{name} {'enabled' if enabled else 'disabled'}"
 
-    def _apply_option(self, option: str) -> str:
-        query = option.endswith("?")
-        if query:
-            option = option[:-1]
+    def _parse_option_token(self, token: str) -> _OptionSpec:
+        """Validate one ``:set`` token without changing any editor state.
+
+        Raises an OptionError subclass describing invalid names, values or
+        out-of-range numbers. State is only modified later by
+        ``_apply_option_spec`` after every token in the command validated.
+        """
+        query = token.endswith("?")
+        option = token[:-1] if query else token
 
         if option == "all":
+            return _OptionSpec("all", "all")
+
+        if "=" in option:
+            raw_name, value = option.split("=", 1)
+            name = self._OPTION_ALIASES.get(raw_name, raw_name)
+
+            if name in ("tabstop", "shiftwidth"):
+                try:
+                    number = int(value)
+                except ValueError as exc:
+                    raise InvalidOptionValueError(
+                        f"Invalid value for {name}: {value}"
+                    ) from exc
+                if not 1 <= number <= 32:
+                    raise OptionRangeError(
+                        f"{name} must be between 1 and 32"
+                    )
+                return _OptionSpec("set", name, number)
+
+            if name in ("maxfilesize", "undolevels", "undomaxchars"):
+                try:
+                    number = (
+                        parse_size(value)
+                        if name == "maxfilesize"
+                        else int(value)
+                    )
+                except NegativeSizeError as exc:
+                    raise OptionRangeError(
+                        f"{name} must not be negative"
+                    ) from exc
+                except ValueError as exc:
+                    raise InvalidOptionValueError(
+                        f"Invalid value for {name}: {value}"
+                    ) from exc
+                if number < 0:
+                    raise OptionRangeError(f"{name} must not be negative")
+                return _OptionSpec("set", name, number)
+
+            if name in self._TOGGLE_ATTRIBUTES:
+                lowered = value.lower()
+                if lowered in ("0", "off", "false", "no"):
+                    return _OptionSpec("set", name, False)
+                if lowered in ("1", "on", "true", "yes"):
+                    return _OptionSpec("set", name, True)
+                raise InvalidOptionValueError(
+                    f"Invalid value for {name}: {value}"
+                )
+
+            raise UnknownOptionError(f"Unknown option: {name}")
+
+        name = option
+        enabled = True
+        if name.startswith("no"):
+            base = self._OPTION_ALIASES.get(name[2:], name[2:])
+            if base in self._TOGGLE_ATTRIBUTES:
+                name = base
+                enabled = False
+
+        name = self._OPTION_ALIASES.get(name, name)
+
+        if name in self._NUMERIC_ATTRIBUTES:
+            return _OptionSpec("query", name)
+        if name in self._TOGGLE_ATTRIBUTES:
+            if query:
+                return _OptionSpec("query", name)
+            return _OptionSpec("set", name, enabled)
+
+        raise UnknownOptionError(f"Unknown option: {option}")
+
+    def _apply_option_spec(self, spec: _OptionSpec) -> str:
+        if spec.kind == "all":
             flags = []
             for name in self._TOGGLE_ATTRIBUTES:
                 if self._option_value(name):
@@ -3206,118 +4749,102 @@ class PyVim:
                 + " ".join(flags)
             )
 
-        if "=" in option:
-            name, value = option.split("=", 1)
-            name = self._OPTION_ALIASES.get(name, name)
+        if spec.kind == "query":
+            if spec.name in self._NUMERIC_ATTRIBUTES:
+                return f"{spec.name}={self._option_value(spec.name)}"
+            value = self._option_value(spec.name)
+            return spec.name if value else "no" + spec.name
 
-            if name in ("tabstop", "shiftwidth"):
-                try:
-                    number = int(value)
-                except ValueError:
-                    return f"Invalid value for {name}: {value}"
-                if not 1 <= number <= 32:
-                    return f"{name} must be between 1 and 32"
-                if name == "tabstop":
-                    self._tabstop = number
-                else:
-                    self._shiftwidth = number
-                return f"{name}={number}"
-
-            if name in ("maxfilesize", "undolevels", "undomaxchars"):
-                try:
-                    number = (
-                        parse_size(value)
-                        if name == "maxfilesize"
-                        else int(value)
-                    )
-                except ValueError:
-                    return f"Invalid value for {name}: {value}"
-                if number < 0:
-                    return f"{name} must not be negative"
-                if name == "maxfilesize":
-                    self._max_file_size = number
-                    self._large_file_warning_size = (
-                        max(1, number // 2) if number else 1_000_000
-                    )
-                elif name == "undolevels":
-                    self._undo_levels = number
-                else:
-                    self._undo_max_chars = number
-                if name != "maxfilesize":
-                    for key in list(self.undo_stacks):
-                        self._trim_history(key)
-                return f"{name}={number}"
-
-            if name in self._TOGGLE_ATTRIBUTES:
-                lowered = value.lower()
-                if lowered in ("0", "off", "false", "no"):
-                    return self._set_toggle(name, False)
-                if lowered in ("1", "on", "true", "yes"):
-                    return self._set_toggle(name, True)
-                return f"Invalid value for {name}: {value}"
-
-            return f"Unknown option: {name}"
-
-        name = option
-        enabled = True
-        if name.startswith("no"):
-            base = self._OPTION_ALIASES.get(name[2:], name[2:])
-            if base in self._TOGGLE_ATTRIBUTES:
-                name = base
-                enabled = False
-
-        name = self._OPTION_ALIASES.get(name, name)
-
+        name = spec.name
+        value = spec.value
         if name in ("tabstop", "shiftwidth"):
-            return f"{name}={self._option_value(name)}"
+            setattr(self, self._NUMERIC_ATTRIBUTES[name], int(value))
+            return f"{name}={value}"
 
         if name == "maxfilesize":
-            return f"{name}={self._max_file_size}"
-        if name == "undolevels":
-            return f"{name}={self._undo_levels}"
-        if name == "undomaxchars":
-            return f"{name}={self._undo_max_chars}"
+            number = int(value)
+            self._max_file_size = number
+            self._large_file_warning_size = (
+                max(1, number // 2) if number else 1_000_000
+            )
+            return f"{name}={number}"
 
-        if name in self._TOGGLE_ATTRIBUTES:
-            if query:
-                value = self._option_value(name)
-                return name if value else "no" + name
-            return self._set_toggle(name, enabled)
+        if name in ("undolevels", "undomaxchars"):
+            number = int(value)
+            setattr(self, self._NUMERIC_ATTRIBUTES[name], number)
+            for key in list(self.undo_stacks):
+                self._trim_history(key)
+            return f"{name}={number}"
 
-        return f"Unknown option: {option}"
+        return self._set_toggle(name, bool(value))
 
-    def _set_option(self, option: str) -> None:
+    def _set_option(self, option: str) -> CommandResult:
         tokens = option.split()
         if not tokens:
             self.message = "Usage: :set option[=value] (try :set all)"
-            return
+            return CommandResult.failure(self.message, "usage")
 
-        messages = [self._apply_option(token) for token in tokens]
+        # Two-phase update: validate every token first so an invalid token
+        # never leaves a partially applied option command behind.
+        try:
+            specs = [self._parse_option_token(token) for token in tokens]
+        except OptionError as exc:
+            self.message = str(exc)
+            return CommandResult.failure(self.message, exc.kind)
+
+        messages = [self._apply_option_spec(spec) for spec in specs]
         self.message = "; ".join(message for message in messages if message)
         self._invalidate()
+        return CommandResult.success(self.message)
 
-    def _substitute(self, command: str) -> None:
-        # Supports literal :s/old/new[/g] on the current line and
-        # :%s/old/new[/g] across the whole buffer. Escaped delimiters
-        # and regular-expression syntax are intentionally not supported.
-        match = re.fullmatch(r"(%?)s/([^/]*)/([^/]*)/([g]*)", command)
+    def _substitute(self, command: str) -> CommandResult:
+        # Supports literal substitution with an optional closing delimiter:
+        #   :[N]s/old/new[/g]  and  :%s/old/new[/g]
+        # N is a 1-based absolute line number, % selects the whole buffer, and
+        # no address selects the current line. Without g, only the first
+        # occurrence on each selected line is replaced. Escaped delimiters and
+        # regular-expression syntax are intentionally not supported.
+        match = re.fullmatch(
+            r"(?:(?P<address>[^\s/]+?)\s*)?s/(?P<old>[^/]*)/"
+            r"(?P<new>[^/]*)(?:/(?P<flags>[g]*))?",
+            command,
+        )
 
         if not match:
-            self.message = "Usage: :s/old/new/ or :%s/old/new/g"
-            return
+            self.message = (
+                "Usage: :s/old/new[/g], :%s/old/new[/g], "
+                "or :{line}s/old/new[/g]"
+            )
+            return CommandResult.failure(self.message, "usage")
 
-        global_scope, old, new, flags = match.groups()
+        address = match.group("address")
+        old = match.group("old")
+        new = match.group("new")
+        flags = match.group("flags") or ""
 
         if not old:
             self.message = "Empty search pattern"
-            return
+            return CommandResult.failure(self.message, "usage")
 
         buf = self.current.text_area.buffer
         text = buf.text
-
         lines = text.split("\n")
-        if global_scope:
+
+        if address == "%":
             first_row, last_row = 0, len(lines) - 1
+        elif address is not None:
+            if not (address.isascii() and address.isdigit()):
+                self.message = f"Invalid line address: {address}"
+                return CommandResult.failure(self.message, "runtime")
+            try:
+                line_number = int(address)
+            except ValueError:
+                self.message = f"Invalid line number: {address}"
+                return CommandResult.failure(self.message, "runtime")
+            if line_number < 1 or line_number > len(lines):
+                self.message = f"Invalid line number: {line_number}"
+                return CommandResult.failure(self.message, "runtime")
+            first_row = last_row = line_number - 1
         else:
             first_row = last_row = buf.document.cursor_position_row
 
@@ -3348,10 +4875,11 @@ class PyVim:
 
         if substitutions == 0:
             self.message = "Pattern not found"
-            return
+            return CommandResult.failure(self.message, "runtime")
 
         self._replace_text("\n".join(lines), record_undo=True)
         self.message = f"{substitutions} substitution(s)"
+        return CommandResult.success(self.message)
 
     def _goto_line(self, number: int) -> None:
         lines = self.current.text_area.text.split("\n")
@@ -3361,7 +4889,7 @@ class PyVim:
         self.message = f"Line {number}"
         self._invalidate()
 
-    def _quit_editor(self, force: bool = False) -> None:
+    def _quit_editor(self, force: bool = False) -> CommandResult:
         modified = [
             entry.name for entry in self.buffers if entry.modified
         ]
@@ -3371,7 +4899,7 @@ class PyVim:
                 f"Unsaved changes in {len(modified)} buffer(s). "
                 "Use :qall! (or :q!) to discard, save them, or use :wall"
             )
-            return
+            return CommandResult.failure(self.message, "runtime")
 
         self._exit_requested = True
 
@@ -3379,6 +4907,7 @@ class PyVim:
         app = self.app
         if app is not None and app.is_running:
             app.exit()
+        return CommandResult.success()
 
     def _register_bindings(self) -> None:
         kb = self.kb
@@ -3425,7 +4954,8 @@ class PyVim:
             else:
                 event.current_buffer.insert_text(data)
 
-            self._snapshot()
+            # No snapshot here: the whole Insert/Replace session (including
+            # pastes) is committed as one undo step when Esc is pressed.
             self.message = f"Pasted {len(data)} character(s)"
             self._invalidate()
 
@@ -3531,14 +5061,12 @@ class PyVim:
                 data = self._prepare_paste(buf, data)
                 if data:
                     self._replace_insert_text(data)
-                    self._snapshot()
                     self.message = f"Pasted {len(data)} character(s)"
                     self._invalidate()
 
             elif key in (Keys.ControlM, Keys.ControlJ):
                 buf.insert_text("\n")
                 self._replace_origin.clear()
-                self._snapshot()
 
             elif key == Keys.ControlH:  # Backspace
                 self._replace_backspace()
@@ -3732,6 +5260,97 @@ class PyVim:
         def previous_buffer(event):
             self._switch_buffer(self.current_index - 1)
 
+        # -- Search Studio bindings (active only while the panel is open) --
+        studio_filter = Condition(lambda: self.search_studio.is_open)
+        studio_confirm_filter = Condition(
+            lambda: self.search_studio.is_open
+            and self.search_studio.confirmation_active
+        )
+
+        @kb.add("c-c", filter=studio_filter, eager=True)
+        def studio_interrupt(event):
+            if self.search_studio.confirmation_active:
+                self.search_studio.cancel_replace_all()
+            else:
+                self.message = "Press Esc to close Search Studio"
+                self._invalidate()
+
+        @kb.add("escape", filter=studio_filter, eager=True)
+        def studio_escape(event):
+            if self.search_studio.confirmation_active:
+                self.search_studio.cancel_replace_all()
+            else:
+                self.search_studio.close()
+
+        @kb.add("enter", filter=studio_filter, eager=True)
+        def studio_enter(event):
+            data = event.data or ""
+            if data == "\n" or data in _CTRL_ENTER_SEQUENCES:
+                self.search_studio.insert_newline_in_active_field()
+            else:
+                self.search_studio.handle_enter()
+
+        @kb.add(Keys.ControlJ, filter=studio_filter, eager=True)
+        def studio_ctrl_enter(event):
+            self.search_studio.insert_newline_in_active_field()
+
+        @kb.add("tab", filter=studio_filter, eager=True)
+        def studio_tab(event):
+            self.search_studio.switch_field(1)
+
+        @kb.add(Keys.BackTab, filter=studio_filter, eager=True)
+        def studio_backtab(event):
+            self.search_studio.switch_field(-1)
+
+        @kb.add(Keys.F3, filter=studio_filter, eager=True)
+        def studio_f3(event):
+            self.search_studio.next_match()
+
+        @kb.add(Keys.F13, filter=studio_filter, eager=True)
+        def studio_shift_f3(event):
+            self.search_studio.previous_match()
+
+        @kb.add(Keys.CPRResponse, filter=studio_filter, eager=True)
+        def studio_shift_f3_cpr(event):
+            if (event.data or "") in _SHIFT_F3_SEQUENCES:
+                self.search_studio.previous_match()
+
+        @kb.add("c-r", filter=studio_filter, eager=True)
+        def studio_ctrl_r(event):
+            data = event.data or ""
+            if data in _CTRL_SHIFT_R_SEQUENCES:
+                self.search_studio.request_replace_all()
+            else:
+                self.search_studio.replace_current()
+
+        @kb.add("y", filter=studio_confirm_filter, eager=True)
+        @kb.add("Y", filter=studio_confirm_filter, eager=True)
+        def studio_confirm_yes(event):
+            self.search_studio.confirm_replace_all()
+
+        @kb.add("n", filter=studio_confirm_filter, eager=True)
+        @kb.add("N", filter=studio_confirm_filter, eager=True)
+        def studio_confirm_no(event):
+            self.search_studio.cancel_replace_all()
+
+        @kb.add(Keys.BracketedPaste, filter=studio_filter, eager=True)
+        def studio_paste(event):
+            data = event.data or ""
+            if not data:
+                return
+            self.search_studio.insert_text_in_active_field(data)
+            self._invalidate()
+
+        @kb.add("c-z", filter=studio_filter, eager=True)
+        def studio_undo(event):
+            self.search_studio.active_buffer().undo()
+            self._invalidate()
+
+        @kb.add("c-y", filter=studio_filter, eager=True)
+        def studio_redo(event):
+            self.search_studio.active_buffer().redo()
+            self._invalidate()
+
     def _cleanup_input_session(self) -> None:
         handle = self._pending_flush_handle
         self._pending_flush_handle = None
@@ -3822,15 +5441,87 @@ def _config_commands(path_text: str) -> list[tuple[int, str]]:
     return commands
 
 
-_CONFIG_ERROR_PREFIXES = (
-    "Not an editor command",
-    "Unknown option",
-    "Invalid value",
-    "Usage:",
-    "No file name",
-    "Pattern not found",
-    "Empty search pattern",
-)
+_HYPHEN_EX_COMMAND = re.compile(r"^-\d")
+
+
+def _normalize_argv(argv: Optional[list[str]]) -> list[str]:
+    """Rewrite option-like ``--cmd`` values into the ``--cmd=VALUE`` form.
+
+    ``argparse`` normally treats a token starting with ``-`` as an option, so
+    a valid Ex command such as ``-1s/foo/bar/`` is not reliably accepted as
+    the value of ``--cmd``. Rewriting only those pairs keeps token order,
+    repeated options, ``--`` handling and argparse's own diagnostics intact.
+    Recognised options (``--help``, ``--version``, ...) are never consumed as
+    command values; a dangling ``--cmd`` is deferred so help/version still
+    take effect while missing values remain argparse errors. The caller's
+    list is never mutated.
+    """
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    parser = build_parser()
+    option_strings = set(parser._option_string_actions)
+    value_options = {
+        option
+        for action in parser._actions
+        if action.nargs != 0
+        for option in action.option_strings
+    }
+
+    def is_option_token(token: str) -> bool:
+        if token == "--" or token in option_strings:
+            return True
+        name, separator, _value = token.partition("=")
+        return bool(separator) and name in option_strings
+
+    normalized: list[str] = []
+    deferred: list[str] = []
+    index = 0
+    count = len(tokens)
+    while index < count:
+        token = tokens[index]
+        if token == "--":
+            normalized.extend(tokens[index:])
+            break
+        if token == "--cmd":
+            next_index = index + 1
+            if next_index >= count:
+                normalized.append(token)
+                index = next_index
+                continue
+            value = tokens[next_index]
+            if value != "--" and is_option_token(value):
+                # A recognised option is not the value of --cmd. Defer the
+                # dangling --cmd so --help/--version still win, while any
+                # other case still fails as a missing argument.
+                deferred.append(token)
+                index = next_index
+                continue
+            if (
+                value.startswith("-")
+                and value != "-"
+                and not _HYPHEN_EX_COMMAND.match(value)
+            ):
+                # Unknown option-looking token (e.g. --unknown-option): keep
+                # the pair untouched so argparse reports it as usual.
+                normalized.append(token)
+                index = next_index
+                continue
+            normalized.append(f"{token}={value}")
+            index = next_index + 1
+            continue
+        if token in value_options:
+            # Another option that consumes a value: copy it and its value
+            # verbatim so a value such as "--cmd" is never reinterpreted.
+            normalized.append(token)
+            if index + 1 < count:
+                normalized.append(tokens[index + 1])
+                index += 2
+            else:
+                index += 1
+            continue
+        normalized.append(token)
+        index += 1
+    normalized.extend(deferred)
+    return normalized
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3907,7 +5598,19 @@ Ex commands:
   :set tabstop=8, :set shiftwidth=4, :set expandtab/noexpandtab
   :set autoindent/noautoindent, :set ignorecase/noignorecase
   :set maxfilesize=SIZE, :set undolevels=N, :set undomaxchars=N
-  :set all, :s/old/new/, :%s/old/new/g, :{line}, :help
+  :set all, :s/old/new[/g], :%s/old/new[/g], :{line}s/old/new[/g], :{line}, :help
+  :sr [s|sr], :search-ui [s|sr]  Open Search Studio (search only / search & replace)
+
+Search Studio:
+  :sr or :search-ui opens the bottom panel in Search & Replace mode; :sr s
+  opens search-only mode and :sr sr opens search & replace mode. Search and
+  Replace are independent multiline input fields (Ctrl+Enter inserts a real
+  newline). Enter runs the search or refreshes the preview, Tab/Shift+Tab
+  switch fields, F3/Shift+F3 move to the next/previous match, Ctrl+R replaces
+  the current match, Ctrl+Shift+R asks for confirmation before replacing all
+  occurrences, and Esc closes the panel (or cancels a pending confirmation).
+  Search is literal (no regex) and matches across newlines; :set ignorecase
+  applies. Replace Current and Replace All are each one undo step.
 
 File integrity:
   Encoding: UTF-8 by default; a UTF-8 BOM is detected and preserved. Use
@@ -3918,12 +5621,14 @@ File integrity:
     (mixed files stay mixed); new/changed lines use the previous line's
     terminator (or the file's dominant EOL for the first line); a changed
     last line keeps the file's original final-newline status.
-  External changes: each buffer fingerprints size+mtime+inode+sha256; :w
-    cancels with a warning if the file was changed, replaced, deleted, or
-    created on disk, and re-checks right before os.replace. Use :w! to force.
+  External changes: each buffer fingerprints size+mtime+inode+permissions+
+    owner/group (when available)+sha256; :w cancels with a warning if the
+    file was changed, replaced, deleted, or created on disk, and re-checks
+    right before os.replace. Use :w! to force.
   Atomic save: temp file in the target directory, flush+fsync, preserve
-    existing permissions, os.replace; symlinks are followed so the symlink
-    stays and its target is updated; temp files are cleaned up on failure.
+    existing permissions (ownership best effort on POSIX), os.replace;
+    symlinks are followed so the symlink stays and its target is updated;
+    temp files are cleaned up on failure. ACLs/xattrs are not preserved.
 
 Undo/redo:
   Per-buffer history; undo/redo restore cursor positions; one Insert or
@@ -4031,22 +5736,30 @@ Configuration:
 def _run_startup_config(
     editor: PyVim, config_path: str
 ) -> bool:
-    """Execute config commands; return True if an exit was requested."""
+    """Execute config commands; return True if an exit was requested.
+
+    Each command returns a structured CommandResult, so failures are
+    detected by outcome rather than by matching message text. A failure
+    raises ConfigError (a FileLoadError) carrying the file path, line number,
+    offending command, and reason. Nonfatal warnings do not abort startup.
+    """
     for number, command in _config_commands(config_path):
-        editor._execute_command(command)
+        result = editor._execute_command(command)
         if editor._exit_requested:
             return True
-        if editor.message.startswith(_CONFIG_ERROR_PREFIXES):
-            raise FileLoadError(
-                f"config {config_path!r} line {number} "
-                f"({command}): {editor.message}"
+        if not result.ok:
+            raise ConfigError(
+                config_path,
+                number,
+                command,
+                result.message or "command failed",
             )
     return False
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(_normalize_argv(argv))
 
     try:
         editor = PyVim(
@@ -4070,9 +5783,14 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         if not editor._exit_requested:
             for command in args.cmd:
-                editor._execute_command(command)
+                result = editor._execute_command(command)
                 if editor._exit_requested:
                     break
+                if not result.ok:
+                    raise FileLoadError(
+                        f"--cmd {command!r}: "
+                        f"{result.message or 'command failed'}"
+                    )
 
         # If startup commands requested exit, no UI/terminal I/O is created.
         editor.run()

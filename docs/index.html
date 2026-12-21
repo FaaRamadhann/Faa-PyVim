@@ -75,13 +75,13 @@
           </p>
 
           <div class="hero-actions">
-            <a class="btn btn-primary" href="https://github.com/FaaRamadhann/Faa-PyVim/releases/download/v0.5.1/faapyvim_0.5.1_Built-in.zip">
+            <a class="btn btn-primary" href="https://github.com/FaaRamadhann/Faa-PyVim/releases/download/v0.5.3/faapyvim_0.5.3_Built-in.zip">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M12 3v12"></path><path d="M7 10l5 5 5-5"></path><path d="M4 21h16"></path>
               </svg>
               <span data-en="Download Built-in">Unduh Built-in</span>
             </a>
-            <a class="btn btn-ghost" href="https://github.com/FaaRamadhann/Faa-PyVim/releases/download/v0.5.1/faapyvim_0.5.1_single.zip">
+            <a class="btn btn-ghost" href="https://github.com/FaaRamadhann/Faa-PyVim/releases/download/v0.5.3/faapyvim_0.5.3_single.zip">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M12 3v12"></path><path d="M7 10l5 5 5-5"></path><path d="M4 21h16"></path>
               </svg>
@@ -130,8 +130,8 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8"></path><path d="M1 3h22v5H1z"></path><path d="M10 12h4"></path></svg>
             </span>
             <h3>Built-in</h3>
-            <p data-en="faapyvim_0.5.1_Built-in.zip - Python 3.14.7 (arm64) and dependencies bundled, about 11 MB. No external Python module needed.">
-              `faapyvim_0.5.1_Built-in.zip` — Python 3.14.7 (arm64) dan dependency
+            <p data-en="faapyvim_0.5.3_Built-in.zip - Python 3.14.7 (arm64) and dependencies bundled, about 11 MB. No external Python module needed.">
+              `faapyvim_0.5.3_Built-in.zip` — Python 3.14.7 (arm64) dan dependency
               dibundel, sekitar 11 MB. Tidak perlu modul Python luar.
             </p>
           </article>
@@ -141,8 +141,8 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3h7v7"></path><path d="M21 3l-9 9"></path><path d="M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"></path></svg>
             </span>
             <h3>Single</h3>
-            <p data-en="faapyvim_0.5.1_single.zip - no Python, about 1.7 MB. Requires Faa Magisk Python or Faa Python3.">
-              `faapyvim_0.5.1_single.zip` — tanpa Python, sekitar 1,7 MB. Butuh
+            <p data-en="faapyvim_0.5.3_single.zip - no Python, about 1.7 MB. Requires Faa Magisk Python or Faa Python3.">
+              `faapyvim_0.5.3_single.zip` — tanpa Python, sekitar 1,7 MB. Butuh
               Faa Magisk Python atau Faa Python3.
             </p>
           </article>
@@ -167,12 +167,17 @@
         <div class="section-head">
           <p class="eyebrow" data-en="What you get">Yang kamu dapat</p>
           <h2 data-en="Small module, complete editing.">Modul kecil, editing lengkap.</h2>
-          <p class="section-sub" data-en="PyVim 0.5.1 adds strict file integrity, cursor-aware undo/redo, mixed-EOL preservation, atomic saves, large-file/binary protection, and headless --cmd execution on top of Vim-style operators, counts, indentation, visual selection, registers, clipboard sync, and multi-buffer editing.">
-            PyVim 0.5.1 menambahkan integritas file ketat, undo/redo yang menjaga
-            posisi kursor, pelestarian EOL campuran, simpan atomik, proteksi file
-            besar/binary, dan eksekusi `--cmd` headless di atas operator ala Vim,
-            count, indentasi, visual selection, register, sinkronisasi clipboard,
-            dan multi-buffer.
+          <p class="section-sub" data-en="PyVim 0.5.3 adds Search Studio: a bottom panel for literal multiline search and replace (:sr/:search-ui), independent Find and Replace inputs, highlighting of every match including across lines, F3/Shift+F3 navigation, and one-undo-step Replace Current/All. It also fixes --cmd values starting with '-' such as -1s/foo/bar/ and cleans up the panel layout. Previous features remain: strict decoding, mixed-EOL preservation, atomic saves, large-file/binary protection, headless --cmd execution, structured config diagnostics, Vim-style operators, visual selection, registers, clipboard sync, and multi-buffer editing.">
+            PyVim 0.5.3 menambahkan Search Studio: panel bawah untuk cari &amp;
+            ganti literal multiline (`:sr`/`:search-ui`), field Find dan Replace
+            independen, highlight semua match termasuk lintas baris, navigasi
+            `F3`/`Shift+F3`, dan Replace Current/All satu langkah undo. Rilis
+            ini juga memperbaiki nilai `--cmd` berawalan `-` seperti
+            `-1s/foo/bar/` dan merapikan layout panel. Fitur sebelumnya tetap
+            ada: decoding ketat, pelestarian EOL campuran, simpan atomik,
+            proteksi file besar/binary, eksekusi `--cmd` headless, diagnostik
+            config terstruktur, operator ala Vim, visual selection, register,
+            sinkronisasi clipboard, dan multi-buffer.
           </p>
         </div>
 
@@ -223,6 +228,14 @@
             </span>
             <h3 data-en="Search & replace">Cari &amp; ganti</h3>
             <p data-en="/ searches forward, ? searches backward, */# search the word under the cursor, n/N jump between matches, and :s/old/new/ or :%s/old/new/g substitutes. ignorecase is supported.">`/` mencari maju, `?` mencari mundur, `*`/`#` mencari kata di bawah kursor, `n`/`N` berpindah hasil, dan `:s/old/new/` atau `:%s/old/new/g` untuk substitute. `ignorecase` didukung.</p>
+          </article>
+
+          <article class="card">
+            <span class="card-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M7 9h10M7 13h10M7 17h6"></path></svg>
+            </span>
+            <h3 data-en="Search Studio">Search Studio</h3>
+            <p data-en=":sr / :search-ui opens a bottom panel for literal multiline search &amp; replace. Find and Replace are independent multiline inputs; every match is highlighted, F3/Shift+F3 navigate, and Ctrl+R / Ctrl+Shift+R replace one or all in a single undo step.">`:sr` / `:search-ui` membuka panel bawah untuk cari &amp; ganti literal multiline. Find dan Replace adalah input multiline independen; semua match di-highlight, `F3`/`Shift+F3` berpindah match, dan `Ctrl+R`/`Ctrl+Shift+R` mengganti satu atau semua dalam satu langkah undo.</p>
           </article>
 
           <article class="card">
@@ -336,7 +349,7 @@
             <span class="step-num">1</span>
             <div>
               <h3 data-en="Download a ZIP">Unduh ZIP</h3>
-              <p data-en="Pick faapyvim_0.5.1_Built-in.zip (bundled Python) or faapyvim_0.5.1_single.zip (external Python) from the latest GitHub release.">Ambil `faapyvim_0.5.1_Built-in.zip` (Python dibundel) atau `faapyvim_0.5.1_single.zip` (Python luar) dari release GitHub terbaru.</p>
+              <p data-en="Pick faapyvim_0.5.3_Built-in.zip (bundled Python) or faapyvim_0.5.3_single.zip (external Python) from the latest GitHub release.">Ambil `faapyvim_0.5.3_Built-in.zip` (Python dibundel) atau `faapyvim_0.5.3_single.zip` (Python luar) dari release GitHub terbaru.</p>
               <a class="text-link" href="https://github.com/FaaRamadhann/Faa-PyVim/releases/latest" data-en="Open latest release →">Buka release terbaru →</a>
             </div>
           </li>
@@ -419,6 +432,7 @@ pyvim notes.txt</code></pre>
               <tr><td><code>:set wrap</code> <code>:set nowrap</code></td><td data-en="Toggle line wrapping">Aktifkan/nonaktifkan wrap</td></tr>
               <tr><td><code>:set maxfilesize=SIZE</code></td><td data-en="File size limit (0 = unlimited)">Batas ukuran file (0 = tanpa batas)</td></tr>
               <tr><td><code>:s/old/new/</code> <code>:%s/old/new/g</code></td><td data-en="Substitute current line / whole buffer">Substitute baris ini / seluruh buffer</td></tr>
+              <tr><td><code>:sr</code> <code>:search-ui</code></td><td data-en="Open Search Studio (search-only / search &amp; replace)">Buka Search Studio (search-only / search &amp; replace)</td></tr>
               <tr><td><code>:{number}</code></td><td data-en="Jump to a line">Lompat ke baris</td></tr>
             </tbody>
           </table>
@@ -437,7 +451,7 @@ pyvim notes.txt</code></pre>
               <tr><td><code>--undo-levels N</code></td><td data-en="Maximum undo steps per buffer (default 500, 0 disables)">Maksimum langkah undo per buffer (default 500, 0 = mati)</td></tr>
               <tr><td><code>--undo-max-chars N</code></td><td data-en="Per-buffer undo memory budget in characters (default 50,000,000)">Anggaran memori undo per buffer dalam karakter (default 50.000.000)</td></tr>
               <tr><td><code>--config PATH</code> <code>-u FILE</code></td><td data-en="Load an Ex-command file at startup (UTF-8, one command per line)">Muat file command Ex saat startup (UTF-8, satu command per baris)</td></tr>
-              <tr><td><code>--cmd 'set ...'</code></td><td data-en="Run an Ex command before the UI; headless if it exits before UI">Jalankan Ex command sebelum UI; headless bila sudah keluar sebelum UI</td></tr>
+              <tr><td><code>--cmd 'set ...'</code></td><td data-en="Run an Ex command before the UI; headless if it exits before UI. Values starting with '-' are accepted as --cmd VALUE or --cmd=VALUE.">Jalankan Ex command sebelum UI; headless bila sudah keluar sebelum UI. Nilai berawalan `-` diterima sebagai `--cmd VALUE` atau `--cmd=VALUE`.</td></tr>
               <tr><td><code>--help</code> <code>--version</code></td><td data-en="Show help or version, then exit">Tampilkan bantuan atau versi, lalu keluar</td></tr>
               <tr><td><code>:set ai</code> <code>:set noai</code></td><td data-en="Toggle auto-indent while the editor is running">Nyalakan/matikan auto-indent saat editor berjalan</td></tr>
             </tbody>
@@ -459,8 +473,8 @@ pyvim notes.txt</code></pre>
 python zip.py
 
 <span class="t-dim"># output (both variants)</span>
-build/faapyvim_0.5.1_Built-in.zip
-build/faapyvim_0.5.1_single.zip</code></pre>
+build/faapyvim_0.5.3_Built-in.zip
+build/faapyvim_0.5.3_single.zip</code></pre>
             <p class="muted" data-en="Use --variant builtin or --variant single to build one package. The repository root is the module root: module.prop, customize.sh, META-INF/, and system/ are packed at the ZIP root.">Pakai `--variant builtin` atau `--variant single` untuk membangun satu paket. Root repository adalah root modul: `module.prop`, `customize.sh`, `META-INF/`, dan `system/` dipaketkan di root ZIP.</p>
           </div>
           <ul class="checklist">
@@ -524,6 +538,10 @@ build/faapyvim_0.5.1_single.zip</code></pre>
           <details>
             <summary data-en="Can I run commands without opening the UI?">Bisa jalankan command tanpa membuka UI?</summary>
             <p data-en="Yes. For example: pyvim input.txt --cmd '%s/old/new/g' --cmd w --cmd q. If startup commands quit before the UI is needed, PyVim runs headless with no non-TTY warning.">Bisa. Contoh: `pyvim input.txt --cmd '%s/old/new/g' --cmd w --cmd q`. Bila command startup sudah keluar sebelum UI diperlukan, PyVim berjalan headless tanpa peringatan non-TTY.</p>
+          </details>
+          <details>
+            <summary data-en="How do I use Search Studio?">Bagaimana memakai Search Studio?</summary>
+            <p data-en="Run :sr or :search-ui inside PyVim to open the bottom panel (:sr s for search-only, :sr sr for search &amp; replace). Type the Find and Replace text, press Enter to search, Tab/Shift+Tab to switch fields, Ctrl+Enter for a newline, F3/Shift+F3 to navigate matches, Ctrl+R to replace the current match, Ctrl+Shift+R to replace all after confirmation, and Esc to close. Search is literal multiline and ignorecase applies.">Jalankan `:sr` atau `:search-ui` di dalam PyVim untuk membuka panel bawah (`:sr s` untuk search-only, `:sr sr` untuk search &amp; replace). Isi Find dan Replace, tekan `Enter` untuk mencari, `Tab`/`Shift+Tab` untuk pindah field, `Ctrl+Enter` untuk baris baru, `F3`/`Shift+F3` untuk berpindah match, `Ctrl+R` untuk mengganti match saat ini, `Ctrl+Shift+R` untuk mengganti semua setelah konfirmasi, dan `Esc` untuk menutup. Pencarian literal multiline dan `ignorecase` berlaku.</p>
           </details>
           <details>
             <summary data-en="How do I update?">Cara update?</summary>

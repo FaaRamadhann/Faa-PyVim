@@ -1,6 +1,6 @@
 id=faapyvim
 name=Faa PyVim
-version=0.5.1
-versionCode=13
+version=0.5.3
+versionCode=15
 author=Faa Ramadhan
-description=PyVim 0.5.1, editor teks berbasis mode terminal (operator d/y/c, count, indent, replace, search, visual, multi-buffer, undo/redo, opsi :set). Integritas file: EOL campuran dipertahankan, encoding ketat, simpan atomik, proteksi perubahan eksternal, batas ukuran file, dan --cmd headless tanpa peringatan non-TTY. Python 3.14.7 arm64 dan dependency sudah dibundel; tidak perlu modul Python terpisah.
+description=PyVim 0.5.3, editor teks berbasis mode terminal (operator d/y/c, count, indent, replace, search, Search Studio, visual, multi-buffer, undo/redo, opsi :set). Search Studio (:sr/:search-ui) untuk cari & ganti multiline literal dengan highlight semua match, Replace Current/All satu langkah undo, dan navigasi F3/Shift+F3. Integritas file: EOL campuran dipertahankan, encoding ketat, simpan atomik, proteksi perubahan eksternal, batas ukuran file, dan --cmd headless (nilai berawalan '-' didukung). Konfigurasi startup dengan diagnostik terstruktur dan validasi opsi atomik. Python 3.14.7 arm64 dan dependency sudah dibundel; tidak perlu modul Python terpisah.

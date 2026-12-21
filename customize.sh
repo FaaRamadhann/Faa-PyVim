@@ -22,10 +22,10 @@ if ! command -v ui_print >/dev/null 2>&1; then
   ui_print() { echo "$1"; }
 fi
 
-MODVER="0.5.1"
+MODVER="0.5.3"
 if [ -f "$MODPATH/module.prop" ]; then
   MODVER=$(grep "^version=" "$MODPATH/module.prop" 2>/dev/null | cut -d= -f2)
-  [ -z "$MODVER" ] && MODVER="0.5.1"
+  [ -z "$MODVER" ] && MODVER="0.5.3"
 fi
 
 RUNTIME_BIN="$MODPATH/system/bin/pyvim-python3.14"
